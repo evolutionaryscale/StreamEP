@@ -1,12 +1,16 @@
-"""Triton kernels for activation_checkpoint_level=2 pool <-> x_recv row
-compaction / re-expansion.
+"""Triton kernels over pool rows.
 
-One ``@triton.jit`` kernel, two ``GATHER`` specializations:
+Activation_checkpoint_level=2 pool <-> x_recv compaction / re-expansion, one
+``@triton.jit`` kernel with two ``GATHER`` specializations, both driven by
+``pool_recv_token`` (slot -> recv-token id, -1 = padding), so compact needs no
+per-token scan:
   * expand  (GATHER=True):  pool[slot]                = x_recv[pool_recv_token[slot]]  (0 if -1 pad)
   * compact (GATHER=False): x_recv[pool_recv_token[slot]] = pool[slot]                 (skip -1 pad)
 
-Both are driven by ``pool_recv_token`` (slot -> recv-token id, -1 = padding), so
-compact needs no per-token scan.
+``zero_padding_rows`` zeroes the padding rows of a pool-shaped tensor in place,
+for consumers that contract over them (the varlen-K dW GEMMs). Padding is the
+tail of each expert's slot range, fewer than ``tile_m`` rows, so it launches one
+program per (expert, H-block) rather than one per slot.
 
 Compile-once for ALL lengths: the row count ``L`` (= TK_padded) is the grid
 dimension, NOT a kernel argument, so it never enters triton's compile key — one
@@ -50,6 +54,17 @@ def _index_copy_rows(
         tl.store(out_ptr + tokc * H + h, v, mask=hmask & valid)
 
 
+@triton.jit
+def _zero_padding_rows(t_ptr, block_offset_ptr, freq_ptr, H, TILE_M: tl.constexpr, BLOCK_H: tl.constexpr):
+    e = tl.program_id(0)
+    start = tl.load(block_offset_ptr + e) * TILE_M + tl.load(freq_ptr + e)  # first padding row
+    end = tl.load(block_offset_ptr + e + 1) * TILE_M
+    rows = start + tl.arange(0, TILE_M)
+    h = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = (rows < end)[:, None] & (h < H)[None, :]
+    tl.store(t_ptr + rows[:, None] * H + h[None, :], tl.zeros([TILE_M, BLOCK_H], dtype=t_ptr.dtype.element_ty), mask=mask)
+
+
 def _check(pool: torch.Tensor, x_recv: torch.Tensor, pool_recv_token: torch.Tensor):
     assert pool.is_contiguous() and x_recv.is_contiguous() and pool_recv_token.is_contiguous()
     TK_padded, H = pool.shape
@@ -72,7 +87,21 @@ def compress_pool_to_recv(pool: torch.Tensor, pool_recv_token: torch.Tensor, out
 
 def reexpand_recv_to_pool(x_recv: torch.Tensor, pool_recv_token: torch.Tensor, out: torch.Tensor, BLOCK_H: int = 512) -> None:
     """x_recv[T_recv, H] -> out[TK_padded, H], in place. Gather-by-slot; padding
-    slots (-1) are zeroed (masked / cu_seqlens-excluded by every consumer)."""
+    slots (-1) are zeroed."""
     TK_padded, H = _check(out, x_recv, pool_recv_token)
     grid = (TK_padded, triton.cdiv(H, BLOCK_H))
     _index_copy_rows[grid](out, x_recv, pool_recv_token, H, GATHER=True, BLOCK_H=BLOCK_H)
+
+
+def zero_padding_rows(
+    pool: torch.Tensor, expert_pool_block_offset: torch.Tensor, expert_frequency: torch.Tensor, tile_m: int, BLOCK_H: int = 128
+) -> None:
+    """pool[TK_padded, H] in place: each expert's padding rows (past its
+    ``expert_frequency[e]`` real rows, up to its next tile boundary) set to zero,
+    real rows untouched."""
+    num_experts = expert_frequency.numel()
+    assert pool.is_contiguous() and expert_pool_block_offset.shape == (num_experts + 1,)
+    assert pool.numel() < _INT32_MAX, f"int32 offset overflow: pool numel {pool.numel()} >= 2**31; widen offsets to int64 in-kernel"
+    H = pool.shape[1]
+    grid = (num_experts, triton.cdiv(H, BLOCK_H))
+    _zero_padding_rows[grid](pool, expert_pool_block_offset, expert_frequency, H, TILE_M=tile_m, BLOCK_H=BLOCK_H)

@@ -45,6 +45,10 @@ class PoolLayout:
         """``expert_pool_block_offset``: [E_local + 1] prefix sum of tiles per expert."""
         return torch.cat([self.tiles.new_zeros(1), self.tiles.cumsum(0)]).to(torch.int32)
 
+    def frequency(self) -> torch.Tensor:
+        """``expert_frequency``: [E_local] real rows per expert."""
+        return torch.tensor(self.rows, device="cuda", dtype=torch.int32)
+
     def slot_expert(self) -> torch.Tensor:
         """[num_slots] expert owning each pool slot."""
         return torch.repeat_interleave(torch.arange(self.num_experts, device="cuda"), self.tiles * TILE_M)

@@ -55,8 +55,9 @@ waste, or fork the kernel forcing it. "Just for now" syncs stay forever.
   reuses the forward's saved `StreamingHandle`, so it runs no metadata kernel
   and no host poll.
 - Padding rows are never initialized; every consumer is padding-aware instead
-  (predicated atomics on `pool_recv_token >= 0`, `seqused_k` for the dW GEMMs,
-  the padding mask in `kernel_y_bwd`). A new consumer must gate the same way.
+  (predicated atomics on `pool_recv_token >= 0`, the padding mask in
+  `kernel_y_bwd`, and `zero_padding_rows` on the dW GEMM operands, which
+  contract over padding). A new consumer must gate the same way.
   Use conditional assignment, never multiplication by a 0/1 mask: the GEMM
   through garbage rows can produce inf/NaN, and `0 * inf = NaN`.
 
@@ -151,12 +152,12 @@ find out why instead of dropping the shape.
 
 - StreamEP diverges freely from upstream DeepEP; when a cleaner streaming
   pipeline conflicts with staying close to upstream, the pipeline wins.
-- The Quack fork is upstream `main` plus the one `seqused_k` commit and must
-  stay that way. Anything streaming-specific (subclasses, EpiOps, schedulers)
-  lives in `stream_ep/stream_moe/`, and the fork is dropped once `seqused_k`
-  lands upstream.
+- Quack is used unmodified from upstream releases. Anything streaming-specific
+  (subclasses, EpiOps, schedulers) lives in `stream_ep/stream_moe/`. StreamEP
+  builds on Quack internals, so evoscale must run the same Quack version.
 - The pixi environments pin the versions evoscale runs. Bumping torch, CUDA,
-  NVSHMEM or cutlass-dsl here goes together with the matching evoscale bump.
+  NVSHMEM, cutlass-dsl or Quack here goes together with the matching evoscale
+  bump.
 
 ## Commits and PRs
 
