@@ -48,13 +48,13 @@ cmd = "python scripts/check_wheel.py"
 description = "Check dist/ holds one release-ready wheel matching pyproject's version"
 
 # Dev / GPU-test env: the build env plus the runtime-only deps of the
-# streaming-MoE kernels, at the same pins as evoscale (the quack fork rev and
-# cutlass-dsl come from evoscale's pixi.toml). stream-ep itself is an editable
+# streaming-MoE kernels, at the same pins as evoscale (quack and cutlass-dsl
+# come from evoscale's pixi.toml). stream-ep itself is an editable
 # install built by the env, so `build-ext` followed by a test task runs the
 # working tree.
 [feature.test.pypi-dependencies]
 stream-ep = { path = ".", editable = true }
-quack-kernels = { git = "https://github.com/evolutionaryscale/quack.git", rev = "1843cb2b9c698cdaddc27cb92026740d88d24624", extras = ["cu13", "heuristics"] }
+quack-kernels = { version = "==0.6.5", extras = ["cu13", "heuristics"] }
 nvidia-cutlass-dsl = { version = "==4.7.0", extras = ["cu13"] }
 pytest = "*"
 
