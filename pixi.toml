@@ -1,7 +1,7 @@
 # Wheel build env. The wheel is consumed by evoscale, so every pin below that
 # reaches the compiled extension must match evoscale's env: python 3.12, torch
-# 2.11.0+cu130 (C++ ABI of libtorch/libc10), nvcc 13.3 (cudart 13 soname), and
-# nvidia-nvshmem-cu13 3.4.5 (device lib is linked statically, host lib is
+# 2.15.0+cu132 (C++ ABI of libtorch/libc10), nvcc 13.3 (cudart 13 soname), and
+# nvidia-nvshmem-cu13 3.7.2 (device lib is linked statically, host lib is
 # loaded from the consumer's env). pyproject.toml declares the same torch /
 # nvshmem pins as runtime requirements, so a mismatched consumer fails to
 # resolve instead of crashing at import.
@@ -28,12 +28,12 @@ libcusparse-dev = "*"
 ninja = "*"
 patchelf = "*"
 pip = "*"
-setuptools = ">=77,<82"  # torch 2.11 requires setuptools<82
+setuptools = ">=77"
 wheel = "*"
 
 [pypi-dependencies]
-torch = { version = "==2.11.0", index = "https://download.pytorch.org/whl/cu130" }
-nvidia-nvshmem-cu13 = "==3.4.5"
+torch = { version = "==2.15.0", index = "https://download.pytorch.org/whl/cu132" }
+nvidia-nvshmem-cu13 = "==3.7.2"
 
 [activation.env]
 CUDA_HOME = "$CONDA_PREFIX"
@@ -58,7 +58,7 @@ quack-kernels = { version = "==0.6.5", extras = ["cu13", "heuristics"] }
 nvidia-cutlass-dsl = { version = "==4.7.0", extras = ["cu13"] }
 pytest = "*"
 
-# evoscale lifts torch's cuda-toolkit==13.0.2 to the 13.3 runtime (its conda
+# evoscale lifts torch's cuda-toolkit==13.2.2 to the 13.3 runtime (its conda
 # cuda-version pin holds it at 13.3); mirror that so tests run on the same CUDA
 # runtime, NCCL and CuTeDSL bindings (NCCL pinned to evoscale's locked
 # version). cuDNN / tvm-ffi use evoscale's ranges and may sit ahead of its lock.

@@ -4,7 +4,7 @@
 # Builds run with `--no-build-isolation` in pixi.toml's env (or the consumer's
 # env), which already provides the pinned torch; the requires line documents
 # the contract and lets pure-isolation builds find the deps too.
-requires = ["setuptools>=77", "wheel", "torch==2.11.0"]
+requires = ["setuptools>=77", "wheel", "torch==2.15.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -15,7 +15,7 @@ version = "0.1.16"
 # versions in pixi.toml's build env: a consumer env with different versions
 # fails to resolve instead of failing at import. The torch edge also makes uv
 # install torch before stream-ep's metadata prep under no-build-isolation.
-dependencies = ["torch==2.11.0", "nvidia-nvshmem-cu13==3.4.5"]
+dependencies = ["torch==2.15.0", "nvidia-nvshmem-cu13==3.7.2"]
 
 [tool.ruff]
 # Matches .clang-format's ColumnLimit.
