@@ -1189,9 +1189,8 @@ StreamingDispatchOutputs Buffer::intranode_dispatch(const torch::Tensor& x,
     // post-poll bundle — too big to coalesce into the same caching-allocator
     // size class as the small bundle. Allocate uninitialized: every
     // downstream consumer either predicates on `pool_recv_token >= 0` (fwd
-    // kernel A's tile-streaming, fwd combine's gather) or uses quack's
-    // `lens_k` to bound the K-tile via TMA's OOB-zero-fill (bwd dW1's
-    // grouped GEMM). Padding rows are never read.
+    // kernel A's tile-streaming, fwd combine's gather) or, for bwd dW1's
+    // grouped GEMM, runs after `zero_padding_rows` zeroes the padding rows.
     // Allocated on the DEFAULT (caller) stream, NOT this dispatch's communicate
     // stream — pool is saved across fwd→bwd and freed at bwd return, after the
     // caller-side layer-end back-edges, so it shares the default pool and reuses
@@ -1366,9 +1365,8 @@ std::tuple<torch::Tensor, torch::Tensor, EventHandle> Buffer::intranode_dispatch
     // (real) slots; padding rows are NOT touched by the receiver. Allocate
     // uninitialized: kernel_y_bwd reads dL_do_pool through its mPaddingMask
     // predicate (zeros (dgate, dup, postact, g) at padding rows BEFORE any
-    // store), and dW2's grouped GEMM reads dL_do_pool through quack's
-    // `lens_k` which bounds the K-tile via TMA's OOB-zero-fill. Padding
-    // rows are never functionally read.
+    // store), and dW2's grouped GEMM runs after `zero_padding_rows` zeroes
+    // the padding rows.
     // Allocated on the DEFAULT (caller) stream, NOT communicate — dL_do_pool is
     // a bwd local freed at bwd return, after the caller-side layer-end
     // back-edges, so it shares the default pool without a record_consumer_stream
@@ -1712,8 +1710,8 @@ StreamingDispatchOutputs Buffer::internode_dispatch(const torch::Tensor& x,
     // post-poll bundle — too big to coalesce into the same caching-allocator
     // size class. Allocate uninitialized: every downstream consumer either
     // predicates on `pool_recv_token >= 0` (kernel A's tile-streaming,
-    // combine's gather) or uses quack's `lens_k` for OOB-zero-fill (bwd dW
-    // grouped GEMM). Padding rows are never read.
+    // combine's gather) or, for the bwd dW grouped GEMM, runs after
+    // `zero_padding_rows` zeroes the padding rows.
     // Allocated on the DEFAULT (caller) stream, NOT communicate — saved across
     // fwd→bwd, freed at bwd return after the caller-side layer-end back-edges, so
     // it shares the default pool without a record_consumer_stream deferral. See
@@ -1914,10 +1912,11 @@ std::tuple<torch::Tensor, torch::Tensor, EventHandle> Buffer::internode_dispatch
     // kernel that writes them; alloc->first-use of a recycled default-pool block
     // is covered by the layer-start communicate.wait_stream(caller) gate.
     // (Whether the zero-init is strictly needed — the intranode dL_do_pool runs
-    // uninitialized, relying on kernel_y_bwd/dW2 masking padding rows, and the
-    // internode receiver has the same K-fanout-over-recv_token_to_slots write
-    // coverage — is a deferred optimization; kept zeroed here to preserve exact
-    // behavior, no regression vs the prior torch::zeros.)
+    // uninitialized, relying on kernel_y_bwd's padding mask and the bwd
+    // `zero_padding_rows` before dW2, and the internode receiver has the same
+    // K-fanout-over-recv_token_to_slots write coverage — is a deferred
+    // optimization; kept zeroed here to preserve exact behavior, no regression
+    // vs the prior torch::zeros.)
     auto dL_do_pool = empty_on_default_pool({TK_padded, hidden}, dL_dy.options(), default_stream_registered_, default_stream_handle_);
     CUDA_CHECK(cudaMemsetAsync(dL_do_pool.data_ptr(), 0x00, dL_do_pool.numel() * dL_dy.element_size(), stream));
     auto i32_opts = at::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);

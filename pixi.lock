@@ -1,6 +1,11 @@
 version: 7
 platforms:
 - name: linux-64
+  virtual-packages:
+  - __unix=0=0
+  - __linux=4.18
+  - __glibc=2.28
+  - __archspec=0=x86_64
 environments:
   default:
     channels:
@@ -256,8 +261,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/sysroot_linux-64-2.28-h4ee821c_9.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/wheel-0.48.0-pyhd8ed1ab_0.conda
-      - pypi: .
-      - pypi: git+https://github.com/evolutionaryscale/quack.git?rev=1843cb2b9c698cdaddc27cb92026740d88d24624#1843cb2b9c698cdaddc27cb92026740d88d24624
+      - pypi: ./
       - pypi: https://download-r2.pytorch.org/whl/cu130/torch-2.11.0%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/08/97/896495b02ec87fd19372f3e5245be12e301651f610b6ec7408bc7e562426/nvidia_cutlass_dsl_libs_base-4.7.0-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/16/92/d1e32e3e0d894fe00b15ce28ad4944ab692713f2e7f0a99787405e43533a/protobuf-6.33.6-cp39-abi3-manylinux2014_x86_64.whl
@@ -283,6 +287,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/62/ac/39793266a20575889f95869ce7bd96374f30b31c53698a268ecf21bd11be/apache_tvm_ffi-0.1.15.post0-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/6c/c0/a98505f18594f1bce828bb159cec0fcf9860562f1a2c85913409fc8f3d9e/fsspec-2026.9.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/71/46/17f022dd3e953bf20a04a028a21ec746d942f8d2af30fa0f124fa0e6a684/pygments-2.21.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/73/d8/f5e56c38b286308d115a171e3c5c44f24e9d03980c3cfd22588df40261fa/quack_kernels-0.6.5-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/76/ce/75a7df4b90256f6924f8355e25bb52351750b2ce654cc926dd6a3aa1e354/nvidia_cutlass_dsl_libs_core-4.7.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/7e/cd/fe58041e9011f307c490e3e17dd48cc516448f7c698a3f2d9d9d65d7e6a8/networkx-3.7-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/84/ec/a86c24290c1882ef7b40c15e177a06d9b1fbe8e960bcce6d053170862a83/nvidia_cufile-1.18.1.6-py3-none-manylinux_2_27_x86_64.whl
@@ -1732,32 +1737,11 @@ packages:
   run_exports: {}
   size: 34528
   timestamp: 1786613220176
-- pypi: .
+- pypi: ./
   name: stream-ep
   requires_dist:
   - torch==2.11.0
   - nvidia-nvshmem-cu13==3.4.5
-- pypi: git+https://github.com/evolutionaryscale/quack.git?rev=1843cb2b9c698cdaddc27cb92026740d88d24624#1843cb2b9c698cdaddc27cb92026740d88d24624
-  name: quack-kernels
-  version: 0.6.4
-  requires_dist:
-  - nvidia-cutlass-dsl==4.7.0
-  - torch ; extra == 'cu13'
-  - torch ; extra != 'cu13'
-  - apache-tvm-ffi>=0.1.6,<0.2
-  - torch-c-dlpack-ext
-  - einops
-  - nvidia-cutlass-dsl[cu13]==4.7.0 ; extra == 'cu13'
-  - nvidia-matmul-heuristics ; extra == 'heuristics'
-  - jax ; extra == 'jax'
-  - jax-tvm-ffi ; extra == 'jax'
-  - pandas ; extra == 'bench'
-  - tyro ; extra == 'bench'
-  - pre-commit ; extra == 'dev'
-  - pytest ; extra == 'dev'
-  - pytest-xdist ; extra == 'dev'
-  - ruff ; extra == 'dev'
-  requires_python: '>=3.10'
 - pypi: https://download-r2.pytorch.org/whl/cu130/torch-2.11.0%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl
   name: torch
   version: 2.11.0+cu130
@@ -2230,6 +2214,27 @@ packages:
   requires_dist:
   - colorama>=0.4.6 ; extra == 'windows-terminal'
   requires_python: '>=3.9'
+- pypi: https://files.pythonhosted.org/packages/73/d8/f5e56c38b286308d115a171e3c5c44f24e9d03980c3cfd22588df40261fa/quack_kernels-0.6.5-py3-none-any.whl
+  name: quack-kernels
+  version: 0.6.5
+  sha256: df1ddd31366c82eb9692fe087c671209189dcbde53c909c81a865d4ee66b158d
+  requires_dist:
+  - nvidia-cutlass-dsl>=4.7
+  - torch
+  - apache-tvm-ffi>=0.1.6,<0.2
+  - torch-c-dlpack-ext
+  - einops
+  - nvidia-cutlass-dsl[cu13]>=4.7 ; extra == 'cu13'
+  - nvidia-matmul-heuristics ; extra == 'heuristics'
+  - jax ; extra == 'jax'
+  - jax-tvm-ffi ; extra == 'jax'
+  - pandas ; extra == 'bench'
+  - tyro ; extra == 'bench'
+  - pre-commit ; extra == 'dev'
+  - pytest ; extra == 'dev'
+  - pytest-xdist ; extra == 'dev'
+  - ruff ; extra == 'dev'
+  requires_python: '>=3.10'
 - pypi: https://files.pythonhosted.org/packages/76/ce/75a7df4b90256f6924f8355e25bb52351750b2ce654cc926dd6a3aa1e354/nvidia_cutlass_dsl_libs_core-4.7.0-py3-none-any.whl
   name: nvidia-cutlass-dsl-libs-core
   version: 4.7.0

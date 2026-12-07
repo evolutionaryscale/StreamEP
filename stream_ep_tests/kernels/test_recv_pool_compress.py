@@ -4,13 +4,16 @@ Level 2 saves each received token once (``x_recv``) instead of the expanded
 pool, where a token's row repeats in every slot it routes to, and re-expands
 it in backward. The round trip must reproduce every real slot bit for bit,
 never read padding into ``x_recv``, and leave padding slots of the re-expanded
-pool exactly zero whatever ``x_recv`` holds.
+pool exactly zero whatever ``x_recv`` holds. ``zero_padding_rows`` must zero
+an expert-major pool's NaN / inf padding rows in place and leave real rows bit
+for bit.
 """
 
 import pytest
 import torch
 
-from stream_ep.stream_moe.recv_pool_compress import compress_pool_to_recv, reexpand_recv_to_pool
+from stream_ep.stream_moe.recv_pool_compress import compress_pool_to_recv, reexpand_recv_to_pool, zero_padding_rows
+from stream_ep_tests.kernels._common import LAYOUTS, TILE_M
 from stream_ep_tests.utils import DTYPE
 
 
@@ -54,3 +57,17 @@ def test_padding_zero_with_inf_in_x_recv():
     expanded = torch.full_like(pool, float("nan"))
     reexpand_recv_to_pool(x_recv, recv, expanded)
     assert not expanded[recv < 0].any(), "re-expanded padding slots not zero"
+
+
+@pytest.mark.parametrize("garbage", [float("nan"), float("inf")], ids=["nan", "inf"])
+@pytest.mark.parametrize("H", [512, 513, 3072])
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_zero_padding_rows(layout, H, garbage):
+    layout = LAYOUTS[layout]
+    real = layout.real()
+    pool = torch.randn(layout.num_slots, H, device="cuda").to(DTYPE)
+    pool[~real] = garbage
+    expected = pool[real].clone()
+    zero_padding_rows(pool, layout.block_offset(), layout.frequency(), TILE_M)
+    assert torch.equal(pool[real], expected), "real rows changed"
+    assert not pool[~real].any(), "padding rows not zero"
