@@ -2245,7 +2245,7 @@ void launch_dispatch_main(const DispatchPoolOut& pool_out,
                           int num_channels,
                           cudaStream_t stream) {
     constexpr int kNumDispatchRDMASenderWarps = 7;
-    constexpr int kNumTMABytesPerWarp = 16384;
+    constexpr int kNumTMABytesPerWarp = 20480;
 
     int num_world_ranks = num_rdma_ranks * NUM_MAX_NVL_PEERS;
     int E_local = shape.num_experts / num_world_ranks;
@@ -3410,7 +3410,7 @@ void launch_dispatch_grads_main(const DispatchGradsIO& io,
                                 int num_channels,
                                 cudaStream_t stream) {
     constexpr int kNumDispatchRDMASenderWarps = 7;
-    constexpr int kNumTMABytesPerWarp = 16384;
+    constexpr int kNumTMABytesPerWarp = 20480;
 
     int num_world_ranks = num_rdma_ranks * NUM_MAX_NVL_PEERS;
     int E_local = shape.num_experts / num_world_ranks;
@@ -4211,7 +4211,7 @@ void launch_combine_main(cudaDataType_t type,
                          uint32_t* combine_reader_prev_head,
                          uint32_t* combine_reader_prev_tail) {
     constexpr int kNumCombineForwarderWarps = 24;
-    constexpr int kNumTMABytesPerSenderWarp = 16384;
+    constexpr int kNumTMABytesPerSenderWarp = 20480;
     constexpr int kNumTMABytesPerForwarderWarp = 9248;
     constexpr int smem_size =
         std::max(kNumTMABytesPerSenderWarp * NUM_MAX_NVL_PEERS, kNumTMABytesPerForwarderWarp * kNumCombineForwarderWarps);
