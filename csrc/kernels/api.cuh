@@ -302,6 +302,20 @@ __host__ __device__ inline int get_num_bytes_per_token(int hidden_int4, int num_
     return ((raw + a - 1) / a) * a;
 }
 
+// The internode NVL token pipelines (dispatch / dispatch_grads forwarders and
+// NVL receivers, combine NVL senders) stage whole tokens through shared memory,
+// per warp: `kNumTMATokenStages` stages of one token each, 16-byte aligned for
+// TMA, then one mbarrier per stage.
+constexpr int kNumTMATokenStages = 2;
+
+__host__ __device__ inline int get_tma_token_stage_stride(int num_bytes_per_token) {
+    return (num_bytes_per_token + 15) & ~15;
+}
+
+__host__ __device__ inline int get_num_tma_token_bytes_per_warp(int num_bytes_per_token) {
+    return kNumTMATokenStages * (get_tma_token_stage_stride(num_bytes_per_token) + static_cast<int>(sizeof(uint64_t)));
+}
+
 // Total bytes occupied by dispatch's NVL sub-buffer chain on
 // `buffer_ptrs[i]`: `nvl_channel_x` + `nvl_channel_prefix_start` +
 // `nvl_channel_prefix_end` + `nvl_channel_head` + `nvl_channel_tail`. Used
