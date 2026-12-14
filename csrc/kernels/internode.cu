@@ -1086,10 +1086,7 @@ __device__ __forceinline__ void receiver_eager_fire(int e_local,
     __syncwarp();
 }
 
-template <int kNumRDMARanks,
-          int kNumTMABytesPerWarp,
-          int kNumDispatchRDMASenderWarps,
-          int kNumTopkRDMARanks = get_num_topk_rdma_ranks(kNumRDMARanks)>
+template <int kNumRDMARanks, int kNumDispatchRDMASenderWarps, int kNumTopkRDMARanks = get_num_topk_rdma_ranks(kNumRDMARanks)>
 __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + NUM_MAX_NVL_PEERS) * 32), 1)
     dispatch_main_kernel(DispatchPoolOut pool_out,
                          DispatchPerTokenOut per_token_out,
@@ -1208,12 +1205,13 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + NUM_MAX_NV
     // 8-byte mbarriers at the tail. Stage `s` (∈ {0, 1}) is one outstanding
     // TMA load; the next iter's load issues into stage `1-s` before this iter
     // waits on its store, so load latency is hidden behind the store-wait.
-    constexpr int kNumStages = 2;
-    const int kStageStride = (num_bytes_per_token + 15) & ~15;
+    constexpr int kNumStages = kNumTMATokenStages;
+    const int kStageStride = get_tma_token_stage_stride(num_bytes_per_token);
+    const int num_tma_bytes_per_warp = get_num_tma_token_bytes_per_warp(num_bytes_per_token);
     extern __shared__ __align__(1024) uint8_t smem_tma_buffer[];
-    auto tma_buffer = [=](int s) { return smem_tma_buffer + target_rank * kNumTMABytesPerWarp + s * kStageStride; };
+    auto tma_buffer = [=](int s) { return smem_tma_buffer + target_rank * num_tma_bytes_per_warp + s * kStageStride; };
     auto tma_mbarrier = [=](int s) {
-        return reinterpret_cast<uint64_t*>(smem_tma_buffer + target_rank * kNumTMABytesPerWarp + kNumStages * kStageStride +
+        return reinterpret_cast<uint64_t*>(smem_tma_buffer + target_rank * num_tma_bytes_per_warp + kNumStages * kStageStride +
                                            s * static_cast<int>(sizeof(uint64_t)));
     };
     uint32_t tma_phase[kNumStages] = {0, 0};
@@ -1222,7 +1220,6 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + NUM_MAX_NV
         for (int s = 0; s < kNumStages; ++s)
             mbarrier_init(tma_mbarrier(s), 1);
         fence_barrier_init();
-        EP_DEVICE_ASSERT(kNumStages * kStageStride + kNumStages * static_cast<int>(sizeof(uint64_t)) <= kNumTMABytesPerWarp);
     }
     __syncwarp();
 
@@ -2043,7 +2040,7 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + NUM_MAX_NV
         // by `target_rank` ∈ [0, NUM_MAX_NVL_PEERS)). Each expert's leader
         // updates its counter; lane 0 walks Pass 2 fire over the same slab.
         // Slab placement: right after the NUM_MAX_NVL_PEERS TMA buffer slabs.
-        int* warp_local_seen = reinterpret_cast<int*>(smem_tma_buffer + NUM_MAX_NVL_PEERS * kNumTMABytesPerWarp +
+        int* warp_local_seen = reinterpret_cast<int*>(smem_tma_buffer + NUM_MAX_NVL_PEERS * num_tma_bytes_per_warp +
                                                       target_rank * kNumRDMARanks * E_local * static_cast<int>(sizeof(int)));
         for (int i = lane_id; i < kNumRDMARanks * E_local; i += 32)
             warp_local_seen[i] = 0;
@@ -2235,6 +2232,21 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + NUM_MAX_NV
     }
 }
 
+// A token too large for the shared-memory TMA stages fails here, at launch,
+// rather than inside the kernel.
+static void check_tma_token_smem(int smem_size, int num_bytes_per_token) {
+    int device = 0, max_smem = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    if (smem_size > max_smem)
+        throw EPException("Assertion",
+                          __FILE__,
+                          __LINE__,
+                          "internode TMA staging of " + std::to_string(num_bytes_per_token) + "-byte tokens needs " +
+                              std::to_string(smem_size) + " bytes of shared memory per block, over the device limit of " +
+                              std::to_string(max_smem));
+}
+
 void launch_dispatch_main(const DispatchPoolOut& pool_out,
                           const DispatchPerTokenOut& per_token_out,
                           const DispatchInputs& inputs,
@@ -2245,18 +2257,20 @@ void launch_dispatch_main(const DispatchPoolOut& pool_out,
                           int num_channels,
                           cudaStream_t stream) {
     constexpr int kNumDispatchRDMASenderWarps = 7;
-    constexpr int kNumTMABytesPerWarp = 16384;
 
     int num_world_ranks = num_rdma_ranks * NUM_MAX_NVL_PEERS;
     int E_local = shape.num_experts / num_world_ranks;
-    int smem_size = kNumTMABytesPerWarp * NUM_MAX_NVL_PEERS + receiver_seen_smem_bytes(num_rdma_ranks, E_local);
+    int num_bytes_per_token = get_num_bytes_per_token(shape.hidden_int4, shape.num_topk, shape.num_topk);
+    int smem_size =
+        get_num_tma_token_bytes_per_warp(num_bytes_per_token) * NUM_MAX_NVL_PEERS + receiver_seen_smem_bytes(num_rdma_ranks, E_local);
+    check_tma_token_smem(smem_size, num_bytes_per_token);
 
-#define DISPATCH_LAUNCH_CASE(num_rdma_ranks_)                                                                  \
-    {                                                                                                          \
-        auto kernel = dispatch_main_kernel<num_rdma_ranks_, kNumTMABytesPerWarp, kNumDispatchRDMASenderWarps>; \
-        SET_SHARED_MEMORY_FOR_TMA(kernel);                                                                     \
-        LAUNCH_KERNEL(&cfg, kernel, pool_out, per_token_out, inputs, tile_signal, shape, env);                 \
-    }                                                                                                          \
+#define DISPATCH_LAUNCH_CASE(num_rdma_ranks_)                                                  \
+    {                                                                                          \
+        auto kernel = dispatch_main_kernel<num_rdma_ranks_, kNumDispatchRDMASenderWarps>;      \
+        SET_SHARED_MEMORY_FOR_TMA(kernel);                                                     \
+        LAUNCH_KERNEL(&cfg, kernel, pool_out, per_token_out, inputs, tile_signal, shape, env); \
+    }                                                                                          \
     break
 
     SETUP_LAUNCH_CONFIG(num_channels * 2, (kNumDispatchRDMASenderWarps + 1 + NUM_MAX_NVL_PEERS) * 32, stream);
@@ -2438,10 +2452,7 @@ __device__ int combine_token(bool is_token_in_rank,
 // complexity at the cost of ~5–10% wasted RDMA + NVL bandwidth per
 // token.
 // ─────────────────────────────────────────────────────────────────────────────
-template <int kNumRDMARanks,
-          int kNumTMABytesPerWarp,
-          int kNumDispatchRDMASenderWarps,
-          int kNumTopkRDMARanks = get_num_topk_rdma_ranks(kNumRDMARanks)>
+template <int kNumRDMARanks, int kNumDispatchRDMASenderWarps, int kNumTopkRDMARanks = get_num_topk_rdma_ranks(kNumRDMARanks)>
 __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + NUM_MAX_NVL_PEERS) * 32), 1) dispatch_grads_main_kernel(
     DispatchGradsIO io, DispatchGradsRouting routing, DispatchGradsTileSignal tile_signal, DispatchGradsShape shape, DispatchEnv env) {
     // Mirror of the fwd internode dispatch_main_kernel entry gate — see comment there.
@@ -2540,12 +2551,13 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + NUM_MAX_NV
 
     // Two-stage TMA pipeline (mirrors `dispatch_main_kernel`). See the
     // companion comment there for the layout / why-this-works.
-    constexpr int kNumStages = 2;
-    const int kStageStride = (num_bytes_per_token + 15) & ~15;
+    constexpr int kNumStages = kNumTMATokenStages;
+    const int kStageStride = get_tma_token_stage_stride(num_bytes_per_token);
+    const int num_tma_bytes_per_warp = get_num_tma_token_bytes_per_warp(num_bytes_per_token);
     extern __shared__ __align__(1024) uint8_t smem_tma_buffer[];
-    auto tma_buffer = [=](int s) { return smem_tma_buffer + target_rank * kNumTMABytesPerWarp + s * kStageStride; };
+    auto tma_buffer = [=](int s) { return smem_tma_buffer + target_rank * num_tma_bytes_per_warp + s * kStageStride; };
     auto tma_mbarrier = [=](int s) {
-        return reinterpret_cast<uint64_t*>(smem_tma_buffer + target_rank * kNumTMABytesPerWarp + kNumStages * kStageStride +
+        return reinterpret_cast<uint64_t*>(smem_tma_buffer + target_rank * num_tma_bytes_per_warp + kNumStages * kStageStride +
                                            s * static_cast<int>(sizeof(uint64_t)));
     };
     uint32_t tma_phase[kNumStages] = {0, 0};
@@ -2554,7 +2566,6 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + NUM_MAX_NV
         for (int s = 0; s < kNumStages; ++s)
             mbarrier_init(tma_mbarrier(s), 1);
         fence_barrier_init();
-        EP_DEVICE_ASSERT(kNumStages * kStageStride + kNumStages * static_cast<int>(sizeof(uint64_t)) <= kNumTMABytesPerWarp);
     }
     __syncwarp();
 
@@ -3263,7 +3274,7 @@ __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + NUM_MAX_NV
         // Per-warp Pass-A-equivalent counter table for eager-fire bookkeeping,
         // mirrors fwd `warp_local_seen`. Placed in SMEM right after the
         // NUM_MAX_NVL_PEERS TMA stage slabs. Each expert's leader updates it.
-        int* warp_local_seen = reinterpret_cast<int*>(smem_tma_buffer + NUM_MAX_NVL_PEERS * kNumTMABytesPerWarp +
+        int* warp_local_seen = reinterpret_cast<int*>(smem_tma_buffer + NUM_MAX_NVL_PEERS * num_tma_bytes_per_warp +
                                                       target_rank * kNumRDMARanks * E_local * static_cast<int>(sizeof(int)));
         for (int i = lane_id; i < kNumRDMARanks * E_local; i += 32)
             warp_local_seen[i] = 0;
@@ -3410,18 +3421,20 @@ void launch_dispatch_grads_main(const DispatchGradsIO& io,
                                 int num_channels,
                                 cudaStream_t stream) {
     constexpr int kNumDispatchRDMASenderWarps = 7;
-    constexpr int kNumTMABytesPerWarp = 16384;
 
     int num_world_ranks = num_rdma_ranks * NUM_MAX_NVL_PEERS;
     int E_local = shape.num_experts / num_world_ranks;
-    int smem_size = kNumTMABytesPerWarp * NUM_MAX_NVL_PEERS + receiver_seen_smem_bytes(num_rdma_ranks, E_local);
+    int num_bytes_per_token = get_num_bytes_per_token(shape.hidden_int4, shape.num_topk, shape.num_topk);
+    int smem_size =
+        get_num_tma_token_bytes_per_warp(num_bytes_per_token) * NUM_MAX_NVL_PEERS + receiver_seen_smem_bytes(num_rdma_ranks, E_local);
+    check_tma_token_smem(smem_size, num_bytes_per_token);
 
-#define DISPATCH_GRADS_LAUNCH_CASE(num_rdma_ranks_)                                                                  \
-    {                                                                                                                \
-        auto kernel = dispatch_grads_main_kernel<num_rdma_ranks_, kNumTMABytesPerWarp, kNumDispatchRDMASenderWarps>; \
-        SET_SHARED_MEMORY_FOR_TMA(kernel);                                                                           \
-        LAUNCH_KERNEL(&cfg, kernel, io, routing, tile_signal, shape, env);                                           \
-    }                                                                                                                \
+#define DISPATCH_GRADS_LAUNCH_CASE(num_rdma_ranks_)                                             \
+    {                                                                                           \
+        auto kernel = dispatch_grads_main_kernel<num_rdma_ranks_, kNumDispatchRDMASenderWarps>; \
+        SET_SHARED_MEMORY_FOR_TMA(kernel);                                                      \
+        LAUNCH_KERNEL(&cfg, kernel, io, routing, tile_signal, shape, env);                      \
+    }                                                                                           \
     break
 
     SETUP_LAUNCH_CONFIG(num_channels * 2, (kNumDispatchRDMASenderWarps + 1 + NUM_MAX_NVL_PEERS) * 32, stream);
@@ -3464,7 +3477,6 @@ template <bool kLowLatencyMode,
           int kNumRDMARanks,
           typename dtype_t,
           int kNumCombineForwarderWarps,
-          int kNumTMABytesPerSenderWarp,
           int kNumTMABytesPerForwarderWarp,
           bool kSendTopkWeights,
           int kNumTopkRDMARanks = get_num_topk_rdma_ranks(kNumRDMARanks),
@@ -3593,12 +3605,13 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine_main_ker
                                     .advance_also(local_buffer_ptr);
 
         // Two-stage TMA pipeline (mirrors `dispatch_main_kernel`'s NVL receiver).
-        constexpr int kNumStages = 2;
-        const int kStageStride = (num_bytes_per_token + 15) & ~15;
+        constexpr int kNumStages = kNumTMATokenStages;
+        const int kStageStride = get_tma_token_stage_stride(num_bytes_per_token);
+        const int num_tma_bytes_per_warp = get_num_tma_token_bytes_per_warp(num_bytes_per_token);
         extern __shared__ __align__(1024) uint8_t smem_tma_buffer[];
-        auto tma_buffer = [=](int s) { return smem_tma_buffer + dst_nvl_rank * kNumTMABytesPerSenderWarp + s * kStageStride; };
+        auto tma_buffer = [=](int s) { return smem_tma_buffer + dst_nvl_rank * num_tma_bytes_per_warp + s * kStageStride; };
         auto tma_mbarrier = [=](int s) {
-            return reinterpret_cast<uint64_t*>(smem_tma_buffer + dst_nvl_rank * kNumTMABytesPerSenderWarp + kNumStages * kStageStride +
+            return reinterpret_cast<uint64_t*>(smem_tma_buffer + dst_nvl_rank * num_tma_bytes_per_warp + kNumStages * kStageStride +
                                                s * static_cast<int>(sizeof(uint64_t)));
         };
         uint32_t tma_phase[kNumStages] = {0, 0};
@@ -3607,7 +3620,6 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * 32, 1) combine_main_ker
             for (int s = 0; s < kNumStages; ++s)
                 mbarrier_init(tma_mbarrier(s), 1);
             fence_barrier_init();
-            EP_DEVICE_ASSERT(kNumStages * kStageStride + kNumStages * static_cast<int>(sizeof(uint64_t)) <= kNumTMABytesPerSenderWarp);
         }
         __syncwarp();
 
@@ -4211,10 +4223,12 @@ void launch_combine_main(cudaDataType_t type,
                          uint32_t* combine_reader_prev_head,
                          uint32_t* combine_reader_prev_tail) {
     constexpr int kNumCombineForwarderWarps = 24;
-    constexpr int kNumTMABytesPerSenderWarp = 16384;
     constexpr int kNumTMABytesPerForwarderWarp = 9248;
-    constexpr int smem_size =
-        std::max(kNumTMABytesPerSenderWarp * NUM_MAX_NVL_PEERS, kNumTMABytesPerForwarderWarp * kNumCombineForwarderWarps);
+    int hidden_int4 = hidden / static_cast<int>(sizeof(int4) / sizeof(nv_bfloat16));
+    int num_bytes_per_token = get_num_bytes_per_token(hidden_int4, 0, num_topk);
+    int smem_size = std::max(get_num_tma_token_bytes_per_warp(num_bytes_per_token) * NUM_MAX_NVL_PEERS,
+                             kNumTMABytesPerForwarderWarp * kNumCombineForwarderWarps);
+    check_tma_token_smem(smem_size, num_bytes_per_token);
 
 #define COMBINE_LAUNCH_CASE_IMPL(num_rdma_ranks, kSendTopkWeights)      \
     {                                                                   \
@@ -4222,7 +4236,6 @@ void launch_combine_main(cudaDataType_t type,
                                           num_rdma_ranks,               \
                                           nv_bfloat16,                  \
                                           kNumCombineForwarderWarps,    \
-                                          kNumTMABytesPerSenderWarp,    \
                                           kNumTMABytesPerForwarderWarp, \
                                           kSendTopkWeights>;            \
         SET_SHARED_MEMORY_FOR_TMA(kernel);                              \
