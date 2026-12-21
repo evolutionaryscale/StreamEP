@@ -69,8 +69,11 @@ from quack.cute_dsl_utils import (
     torch2cute_dtype_map,
 )
 from quack.epilogue.ops import ColVecLoad, EpiOp, EpiSmemBytes
-from quack.rounding import RoundingMode
+from quack.gemm_base import NamedBarrierGemm
+from quack.gemm_sm90 import GemmSm90
+from quack.gemm_sm100 import GemmSm100
 from quack.gemm_tvm_ffi_utils import compile_gemm_kernel
+from quack.rounding import RoundingMode
 from quack.varlen_utils import VarlenArguments
 
 from stream_ep.stream_moe.ptx_helpers import (
@@ -79,10 +82,15 @@ from stream_ep.stream_moe.ptx_helpers import (
     threadfence_gpu,
 )
 from stream_ep.stream_moe.streaming_gemm_base import (
-    StreamingGemmBase,
+    StreamingGemmMixin,
     StreamingTileSchedulerOptions,
+    select_streaming_gemm_cls,
 )
 from stream_ep.stream_moe.tile_scheduler import MAX_LOCAL_EXPERTS
+
+# Epilogue-scoped named barrier for AtomicScatterStore.end(), placed past
+# quack's NamedBarrierGemm range (1..8, incl. SM100's ClcThrottle=8).
+_SCATTER_END_BARRIER_ID = int(max(NamedBarrierGemm)) + 1
 
 
 # ---------------------------------------------------------------------------
@@ -140,26 +148,21 @@ class AtomicScatterStore(EpiOp):
     allocation, per-tile recv_token load, and the per-tile end bookkeeping.
     """
 
-    # Per-row N padding (in bf16 elements) for the un-swizzled staging tile.
-    # The dominant cost of the scatter epilogue was a 3.6-way shared-LOAD bank
-    # conflict on the staging SMEM. Root cause: the staging carried the
-    # WGMMA/TMA ``Swizzle<2,4,3>`` 64-byte swizzle, but the scatter read is a
-    # manual scalar/v4 bf16 gather the swizzle was never designed to
-    # de-conflict — and the staging has NO TMA/WGMMA consumer (``mD=None``), so
-    # the swizzle is dead weight. We replace it with a plain row-major layout
-    # whose N stride is padded from 32 to 34 bf16/row.
+    # Per-row N padding (in bf16 elements) for the un-swizzled staging tile:
+    # `epi_tile_N + 2` (34 on SM90 where epi_tile_N=32; 66 on SM100 where
+    # epi_tile_N=64).
     #
-    # Why 34 (and not 33): the bank-conflict fix only needs the row stride's
-    # 4-byte-WORD count to be coprime with the 16 shared-memory banks (so
-    # consecutive rows rotate onto different bank sets instead of aliasing).
-    # 34 bf16 = 68 bytes = 17 4-byte words, and gcd(17, 16) = 1 → rows rotate.
-    # 34 (even) ALSO keeps every row's base 4-byte aligned, which a 33 (odd)
-    # pad does not: the R2S store and the bf16x2-pair `recast_tensor(row,
-    # Int32)` read both require 32-bit alignment, and odd-`m` rows under a 33
-    # pad land at a 2-byte-only-aligned offset (`m*66` bytes). 34 satisfies
-    # both the de-conflict and the alignment constraint. The pad costs
-    # +512 bytes/stage; total epilogue SMEM stays within the 1-block/SM budget.
-    SMEM_N_PAD = 34
+    # The dominant cost of the scatter epilogue was a 3.6-way shared-LOAD bank
+    # conflict on the staging SMEM from the dead WGMMA/TMA swizzle (`mD=None`).
+    # Padding by +2 bf16 (one 4-byte word) makes the row stride's 4-byte-word
+    # count odd (`epi_tile_N // 2 + 1`, always coprime with the 16 SMEM banks
+    # for any multiple-of-8 `epi_tile_N`) so consecutive rows rotate across
+    # banks, while keeping every row 4-byte aligned for 32-bit R2S stores and
+    # bf16x2-pair `recast_tensor(..., Int32)` reads.
+    @staticmethod
+    def _pad_n(epi_tile_n: int) -> int:
+        assert epi_tile_n % 8 == 0, f"AtomicScatterStore requires epi_tile_N % 8 == 0, got {epi_tile_n}"
+        return epi_tile_n + 2
 
     def __init__(self, name: str = "scatter"):
         super().__init__(name)
@@ -170,14 +173,15 @@ class AtomicScatterStore(EpiOp):
 
     def _make_staging_layout(self, gemm):
         """Plain (un-swizzled) row-major staging layout
-        ``(epi_tile_M, epi_tile_N, epi_stage)`` with the N stride padded to
-        ``SMEM_N_PAD`` bf16/row. Replaces the dead ``Swizzle<2,4,3>`` atom —
-        see ``SMEM_N_PAD`` for why padding (not swizzle) de-conflicts the
-        scalar scatter read."""
-        epi_tile_M = gemm.epi_tile[0]
-        epi_tile_N = gemm.epi_tile[1]
+        ``(epi_tile_M, epi_tile_N, epi_stage)`` with N stride padded by +2
+        bf16/row to de-conflict the scalar scatter read."""
+        assert not isinstance(gemm.epi_tile[1], cute.Layout) or cute.coalesce(gemm.epi_tile[1]).stride == 1, (
+            f"AtomicScatterStore requires a contiguous epi_tile_N, got {gemm.epi_tile[1]}"
+        )
+        epi_tile_M = int(cute.size(gemm.epi_tile[0]))
+        epi_tile_N = int(cute.size(gemm.epi_tile[1]))
         epi_stage = gemm.epi_stage
-        pad = self.SMEM_N_PAD
+        pad = self._pad_n(epi_tile_N)
         return cute.make_layout(
             (epi_tile_M, epi_tile_N, epi_stage),
             stride=(pad, 1, epi_tile_M * pad),
@@ -199,14 +203,9 @@ class AtomicScatterStore(EpiOp):
         # are per-CTA-tile (unstaged). EpiSmemBytes keeps the two separate so
         # the framework can multiply the staged part by `epi_stage` at
         # allocation time.
-        #
-        # The staging is the un-swizzled, N-padded layout (see SMEM_N_PAD), so
-        # the per-stage byte count uses the PADDED row stride (epi_tile_M rows ×
-        # SMEM_N_PAD bf16/row), not the dense epi_tile element count. Reporting
-        # the padded size keeps `_compute_stages`'s SMEM budget accounting in
-        # sync with the actual `cute.cosize(staging_layout)` allocation.
-        epi_tile_M = epi_tile[0]
-        bf16_bytes_per_stage = epi_tile_M * self.SMEM_N_PAD * 2
+        epi_tile_M = int(cute.size(epi_tile[0]))
+        epi_tile_N = int(cute.size(epi_tile[1]))
+        bf16_bytes_per_stage = epi_tile_M * self._pad_n(epi_tile_N) * 2
         return EpiSmemBytes(
             d_stage=bf16_bytes_per_stage,
             unstaged=cta_tile_shape_mnk[0] * 4 + 16,
@@ -271,13 +270,10 @@ class AtomicScatterStore(EpiOp):
         # rely on the surrounding epilogue_barrier (called by the consumer side)
         # to make the load visible.
         #
-        # Thread `tidx` and `tile_coord_mnkl` into the per-tile state: the
-        # scatter runs in the leaf `epi_visit_subtile` (the only per-subtile hook
-        # with the `tRS_rD` register fragment), which does NOT receive them as
-        # args. `tidx` slices the R2S copy; `tile_coord_mnkl[1]` gives the N
-        # origin. `end()` receives both as its own args, so it just ignores the
-        # two trailing state fields.
-        return (staging_t, recv_token_t, is_last_t, pool_start, ctx.tidx, ctx.tile_coord_mnkl)
+        # Thread `tidx`, `tile_coord_mnkl`, and `tiled_copy_t2r` (SM100 TMEM
+        # copy reference; None on SM90) into the per-tile state so `_scatter_store`
+        # inside `epi_visit_subtile` can slice R2S and resolve the N origin.
+        return (staging_t, recv_token_t, is_last_t, pool_start, ctx.tidx, ctx.tile_coord_mnkl, ctx.tiled_copy_t2r)
 
     def begin_loop(self, gemm, state, epi_coord):
         # Thread `epi_coord` to the leaf's `epi_visit_subtile` (via
@@ -315,9 +311,9 @@ class AtomicScatterStore(EpiOp):
         """
         if const_expr(param is None):
             return
-        # `begin()` threaded tidx + tile_coord_mnkl for the leaf scatter; `end()`
-        # gets both as its own args, so ignore the two trailing state fields.
-        staging_t, recv_token_t, is_last_t, pool_start, _tidx, _tile_coord_mnkl = state
+        # `begin()` threaded tidx + tile_coord_mnkl + tiled_copy_t2r for the leaf
+        # scatter; `end()` gets them directly as args.
+        staging_t, recv_token_t, is_last_t, pool_start, _tidx, _tile_coord_mnkl, _tiled_copy_t2r = state
 
         # Reconstruct tile_id from batch_idx + pid_m.
         # tile_id = expert_pool_block_offset[batch_idx] + pid_m.
@@ -360,10 +356,10 @@ class AtomicScatterStore(EpiOp):
                 threadfence_gpu()
             is_last_t[0] = Int32(1) if is_last_stripe else Int32(0)
 
-        # Epilogue-scoped named barrier (id=8 — outside NamedBarrierGemm's
-        # 1..7 range). Synchronizes all `num_epi_threads` epilogue threads
-        # of the CTA so they observe thread 0's stamp + threadfence above.
-        cute.arch.barrier(barrier_id=8, number_of_threads=num_epi_threads)
+        # Epilogue-scoped named barrier (outside NamedBarrierGemm).
+        # Synchronizes all `num_epi_threads` epilogue threads of the CTA so
+        # they observe thread 0's stamp + threadfence above.
+        cute.arch.barrier(barrier_id=_SCATTER_END_BARRIER_ID, number_of_threads=num_epi_threads)
 
         is_last = is_last_t[0]
         if is_last == Int32(1) and tidx < Int32(tile_M):
@@ -392,7 +388,7 @@ class AtomicScatterStore(EpiOp):
 # and kernel A bwd). Holds the scatter store seam + aux no-ops + RN pin; leaves
 # add only their own _epi_ops / EpilogueArguments / epi_visit_subtile.
 # ---------------------------------------------------------------------------
-class StreamingScatterBase(StreamingGemmBase):
+class StreamingScatterMixin(StreamingGemmMixin):
     """Shared epilogue machinery for the streaming atomic-scatter kernels.
 
     The Y-family writes its output via an all-epi-warps coalesced
@@ -410,7 +406,7 @@ class StreamingScatterBase(StreamingGemmBase):
         scatter store bypasses the framework's SR store path) and builds params
         from the leaf's ``_epi_ops``.
       - ``_scatter_plain_r2s_copy`` — the plain (non-StMatrix) R2S copy for the
-        un-swizzled padded staging.
+        un-swizzled padded staging (SM90 WGMMA-derived or SM100 TMEM-derived).
       - ``_scatter_store`` — R2S into the AtomicScatterStore staging, then the
         all-epi-warps coalesced predicated v4 atomic-scatter. Called from each
         leaf's ``epi_visit_subtile``.
@@ -419,10 +415,10 @@ class StreamingScatterBase(StreamingGemmBase):
     ``AtomicScatterStore.is_tile_store()`` is False, so the mixin yields an
     empty ``store_ctxs`` and never runs an aux store/convert.
 
-    Leaves (``StreamingMoeY``, ``StreamingMoeABwd``) supply ``_epi_ops`` (with
-    the shared ``AtomicScatterStore``), their ``EpilogueArguments``, and
+    Leaves (``StreamingMoeYMixin``, ``StreamingMoeABwdMixin``) supply ``_epi_ops``
+    (with the shared ``AtomicScatterStore``), their ``EpilogueArguments``, and
     ``epi_visit_subtile``. Scheduler hooks + the ``__call__`` shim come from
-    ``StreamingGemmBase``.
+    ``StreamingGemmMixin``.
     """
 
     _epi_param_bases = (ParamsBase,)
@@ -437,22 +433,19 @@ class StreamingScatterBase(StreamingGemmBase):
         self.rounding_mode = RoundingMode.RN
         return self.EpilogueParams(**self._epi_ops_to_params_dict(args))
 
-    def _scatter_plain_r2s_copy(self, dtype):
+    def _scatter_plain_r2s_copy(self, dtype, tiled_copy_t2r=None):
         """Build a PLAIN (non-StMatrix) register→SMEM tiled copy for the
         atomic-scatter staging.
 
-        Reuses the MMA-derived `tiled_copy_C_atom` (so the thread→(M,N)
-        coordinate map matches the framework's `tRS_rD` register tensor
-        exactly) but swaps the StMatrix value atom for a `CopyUniversalOp`
-        (`num_bits_per_copy=32` → 2 bf16/store along the contiguous N axis).
-        StMatrix can't be used here: its hardware-fixed transposed lane→address
-        pattern assumes the WGMMA/TMA swizzle, which the un-swizzled padded
-        staging (see `AtomicScatterStore.SMEM_N_PAD`) no longer carries.
-
-        Constexpr — folded at trace time, no runtime cost.
+        Swaps StMatrix for a `CopyUniversalOp` (`num_bits_per_copy=32` → 2
+        bf16/store along the contiguous N axis) while preserving the exact
+        thread→(M,N) coordinate map of `tRS_rD` (derived from `tiled_copy_t2r`
+        on SM100 and from `epilog_smem_copy_atom(self.tiled_mma)` on SM90).
         """
-        tiled_copy_C_atom = self.epilog_smem_copy_atom(self.tiled_mma)
         plain_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=32)
+        if const_expr(self.arch >= 100):
+            return cute.make_tiled_copy_D(plain_atom, tiled_copy_t2r)
+        tiled_copy_C_atom = self.epilog_smem_copy_atom(self.tiled_mma)
         return cute.make_tiled_copy_S(plain_atom, tiled_copy_C_atom)
 
     # `epi_setup_aux_out` / `epi_convert_aux_out` are no longer overridden:
@@ -484,34 +477,18 @@ class StreamingScatterBase(StreamingGemmBase):
             _pool_start,
             tidx,
             tile_coord_mnkl,
+            tiled_copy_t2r,
             epi_coord,
         ) = epi_loop_tensors["scatter"]
 
         # 2. R2S: register acc → staging SMEM.
-        #
-        # The framework's `tiled_copy_r2s` is an StMatrix atom
-        # (`sm90_get_smem_store_op` → `StMatrix8x8x16bOp`) whose hardware-fixed
-        # transposed 8x8 lane→address pattern is matched to the WGMMA/TMA
-        # swizzle. Our staging is now an un-swizzled, N-padded plain layout
-        # (see `AtomicScatterStore.SMEM_N_PAD`), so StMatrix would scatter the
-        # registers to the wrong physical addresses. Build a PLAIN R2S tiled
-        # copy with the SAME thread→(M,N) coordinate map (the MMA-derived
-        # `tiled_copy_C_atom`) but a `CopyUniversalOp` value atom: `partition_D`
-        # over the plain staging then resolves each register to its correct
-        # row-major padded address via the layout strides alone. The plain
-        # copy's per-thread value layout is element-for-element identical to
-        # the StMatrix `tRS_rD` layout (same 8 (M,N) coords in the same order),
-        # so `retile=True` re-tiles `tRS_rD` losslessly.
-        plain_r2s = self._scatter_plain_r2s_copy(staging_t.element_type)
+        plain_r2s = self._scatter_plain_r2s_copy(staging_t.element_type, tiled_copy_t2r)
         thr_copy_r2s = plain_r2s.get_slice(tidx)
         tRS_sScatter = thr_copy_r2s.partition_D(staging_t)
         # Single staging buffer. The R2S and the scatter for a subtile are
         # serialized by the barrier below, and consecutive subtiles are
         # separated by the driver store block's barriers, so buffer 0 is
-        # WAR-safe every subtile. (The old `(num_prev_subtiles + epi_idx) %
-        # epi_stage` rotation gave no cross-subtile overlap here — the barrier
-        # already serialized R2S→scatter — and `epi_idx`/`num_prev_subtiles`
-        # are not visible to this hook. Revisit only if the perf pass wants it.)
+        # WAR-safe every subtile.
         epi_buffer = 0
         copy_utils.cvt_copy(
             plain_r2s,
@@ -527,9 +504,11 @@ class StreamingScatterBase(StreamingGemmBase):
         # 4. Per-warp coalesced atomic-scatter from staging.
         # staging_t shape: (epi_tile_M, epi_tile_N, epi_stage), n_major.
         # epi_coord = (epi_m, epi_n) within the cta-tile's (tile_M / epi_tile_M,
-        # tile_N / epi_tile_N) grid of subtiles.
-        epi_tile_M = const_expr(self.epi_tile[0])
-        epi_tile_N = const_expr(self.epi_tile[1])
+        # tile_N / epi_tile_N) grid of subtiles. Read extents from staging_t
+        # (a device-region tensor) rather than self.epi_tile (whose SM100 Layout
+        # entries are host-region SSA values).
+        epi_tile_M = const_expr(cute.size(staging_t, mode=[0]))
+        epi_tile_N = const_expr(cute.size(staging_t, mode=[1]))
         cta_tile_N = const_expr(self.cta_tile_shape_mnk[1])
 
         n_origin = tile_coord_mnkl[1] * Int32(cta_tile_N) + epi_coord[1] * Int32(epi_tile_N)
@@ -641,7 +620,7 @@ class StreamingScatterBase(StreamingGemmBase):
 # token, with a per-recv-token weight multiply. Adds the weight to the shared
 # scatter base.
 # ---------------------------------------------------------------------------
-class StreamingMoeY(StreamingScatterBase):
+class StreamingMoeYMixin(StreamingScatterMixin):
     """Streaming-MoE kernel Y: streaming GEMM + fused atomic-scatter epilogue,
     with a per-row (per-recv-token) weight multiply on the accumulator.
 
@@ -655,7 +634,7 @@ class StreamingMoeY(StreamingScatterBase):
         y_done_per_token[r] on hit-zero).
 
     Everything else — the scatter store seam, aux no-ops, RN pin, scheduler
-    hooks, __call__ — comes from StreamingScatterBase / StreamingGemmBase.
+    hooks, __call__ — comes from StreamingScatterMixin / StreamingGemmMixin.
     """
 
     _epi_ops = (ColVecLoad("mColVecBroadcast"), AtomicScatterStore("scatter"))
@@ -686,6 +665,14 @@ class StreamingMoeY(StreamingScatterBase):
         return ()
 
 
+class StreamingMoeYSm90(StreamingMoeYMixin, GemmSm90):
+    pass
+
+
+class StreamingMoeYSm100(StreamingMoeYMixin, GemmSm100):
+    pass
+
+
 # ---------------------------------------------------------------------------
 # JIT compile factory.
 # ---------------------------------------------------------------------------
@@ -700,7 +687,7 @@ def _compile_streaming_moe_y(
     cluster_n: int,
     device_capacity,
 ):
-    assert device_capacity[0] == 9, "Streaming MoE kernel Y is SM90-only"
+    gemm_cls = select_streaming_gemm_cls(device_capacity, StreamingMoeYSm90, StreamingMoeYSm100, name="Streaming MoE kernel Y")
 
     I_sym = cute.sym_int()
     H_sym = cute.sym_int()
@@ -768,12 +755,12 @@ def _compile_streaming_moe_y(
         started_flag=started_flag_fake,
     )
 
-    epi_args = StreamingMoeY.EpilogueArguments(scatter=scatter, mColVecBroadcast=pool_topk_weight)
+    epi_args = StreamingMoeYMixin.EpilogueArguments(scatter=scatter, mColVecBroadcast=pool_topk_weight)
 
     varlen_args = VarlenArguments(mCuSeqlensM=mCuSeqlensM, mCuSeqlensK=None, mAIdx=None)
 
     return compile_gemm_kernel(
-        StreamingMoeY,
+        gemm_cls,
         a_dtype,
         (tile_m, tile_n),
         (cluster_m, cluster_n, 1),
@@ -884,7 +871,7 @@ def streaming_moe_y(
     cu_seqlens_m = (expert_pool_block_offset.to(torch.int32) * tile_m).contiguous()
 
     device_capacity = get_device_capacity(postact_a.device)
-    assert device_capacity[0] == 9, "Streaming MoE kernel Y is SM90-only"
+    select_streaming_gemm_cls(device_capacity, StreamingMoeYSm90, StreamingMoeYSm100, name="Streaming MoE kernel Y")
 
     a_dtype = torch2cute_dtype_map[postact_a.dtype]
     b_dtype = torch2cute_dtype_map[W2.dtype]
@@ -925,7 +912,7 @@ def streaming_moe_y(
         combine_seq=Int64(combine_seq),
         num_pid_n=Int32(num_pid_n),
     )
-    epi_args = StreamingMoeY.EpilogueArguments(scatter=scatter, mColVecBroadcast=pool_topk_weight)
+    epi_args = StreamingMoeYMixin.EpilogueArguments(scatter=scatter, mColVecBroadcast=pool_topk_weight)
     if started_flag is None:
         started_flag = torch.zeros(1, dtype=torch.int32, device=postact_a.device)
     assert started_flag.shape == (1,) and started_flag.dtype == torch.int32

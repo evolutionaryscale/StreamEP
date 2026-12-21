@@ -65,23 +65,28 @@ from quack.cute_dsl_utils import (
     mlir_namedtuple,
     torch2cute_dtype_map,
 )
+from quack.gemm_sm90 import GemmSm90
+from quack.gemm_sm100 import GemmSm100
 from quack.gemm_tvm_ffi_utils import compile_gemm_kernel
 from quack.varlen_utils import VarlenArguments
 
 from stream_ep.stream_moe.kernel_y import (
     AtomicScatterStore,
     ScatterParams,
-    StreamingScatterBase,
+    StreamingScatterMixin,
     scatter_num_pid_n,
 )
-from stream_ep.stream_moe.streaming_gemm_base import StreamingTileSchedulerOptions
+from stream_ep.stream_moe.streaming_gemm_base import (
+    StreamingTileSchedulerOptions,
+    select_streaming_gemm_cls,
+)
 from stream_ep.stream_moe.tile_scheduler import MAX_LOCAL_EXPERTS
 
 
 # ---------------------------------------------------------------------------
-# Streaming kernel A bwd class.
+# Streaming kernel A bwd class (SM90 + SM100).
 # ---------------------------------------------------------------------------
-class StreamingMoeABwd(StreamingScatterBase):
+class StreamingMoeABwdMixin(StreamingScatterMixin):
     """Streaming-MoE kernel A bwd: NN GEMM `dL/dswiglu_in @ W1` with fused
     atomic-scatter epilogue into `dL_dx_per_r`.
 
@@ -133,9 +138,13 @@ class StreamingMoeABwd(StreamingScatterBase):
         self._scatter_store(params, epi_loop_tensors, tRS_rD)
         return ()
 
-    # Scheduler hooks (get_scheduler_class / get_scheduler_arguments) and the
-    # __call__ type-shim are inherited from StreamingScatterBase /
-    # StreamingGemmBase.
+
+class StreamingMoeABwdSm90(StreamingMoeABwdMixin, GemmSm90):
+    pass
+
+
+class StreamingMoeABwdSm100(StreamingMoeABwdMixin, GemmSm100):
+    pass
 
 
 # ---------------------------------------------------------------------------
@@ -152,7 +161,7 @@ def _compile_streaming_moe_a_bwd(
     cluster_n: int,
     device_capacity,
 ):
-    assert device_capacity[0] == 9, "Streaming MoE kernel A bwd is SM90-only for now"
+    gemm_cls = select_streaming_gemm_cls(device_capacity, StreamingMoeABwdSm90, StreamingMoeABwdSm100, name="Streaming MoE kernel A bwd")
 
     H_sym = cute.sym_int()
     I2_sym = cute.sym_int()
@@ -221,12 +230,12 @@ def _compile_streaming_moe_a_bwd(
         started_flag=started_flag_fake,
     )
 
-    epi_args = StreamingMoeABwd.EpilogueArguments(scatter=scatter)
+    epi_args = StreamingMoeABwdMixin.EpilogueArguments(scatter=scatter)
 
     varlen_args = VarlenArguments(mCuSeqlensM=mCuSeqlensM, mCuSeqlensK=None, mAIdx=None)
 
     return compile_gemm_kernel(
-        StreamingMoeABwd,
+        gemm_cls,
         a_dtype,
         (tile_m, tile_n),
         (cluster_m, cluster_n, 1),
@@ -348,7 +357,7 @@ def streaming_moe_a_bwd(
     cu_seqlens_m = (expert_pool_block_offset.to(torch.int32) * tile_m).contiguous()
 
     device_capacity = get_device_capacity(dL_dswiglu_in.device)
-    assert device_capacity[0] == 9, "Streaming MoE kernel A bwd is SM90-only for now"
+    select_streaming_gemm_cls(device_capacity, StreamingMoeABwdSm90, StreamingMoeABwdSm100, name="Streaming MoE kernel A bwd")
 
     a_dtype = torch2cute_dtype_map[dL_dswiglu_in.dtype]
     b_dtype = torch2cute_dtype_map[W1.dtype]
@@ -390,7 +399,7 @@ def streaming_moe_a_bwd(
         combine_seq=Int64(dispatch_seq),
         num_pid_n=Int32(num_pid_n),
     )
-    epi_args = StreamingMoeABwd.EpilogueArguments(scatter=scatter)
+    epi_args = StreamingMoeABwdMixin.EpilogueArguments(scatter=scatter)
     if started_flag is None:
         started_flag = torch.zeros(1, dtype=torch.int32, device=dL_dswiglu_in.device)
     assert started_flag.shape == (1,) and started_flag.dtype == torch.int32

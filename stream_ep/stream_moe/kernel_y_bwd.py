@@ -97,6 +97,8 @@ from quack.cute_dsl_utils import (
 )
 from quack.epilogue.ops import ColVecLoad, TileStore, colvec_reduce_accumulate
 from quack.gemm_default_epi import GemmDefaultEpiMixin
+from quack.gemm_sm90 import GemmSm90
+from quack.gemm_sm100 import GemmSm100
 from quack.gemm_tvm_ffi_utils import compile_gemm_kernel
 from quack.rounding import RoundingMode
 from quack.varlen_utils import VarlenArguments
@@ -110,16 +112,17 @@ from stream_ep.stream_moe.expert_dropout import (
     keep_threshold,
 )
 from stream_ep.stream_moe.streaming_gemm_base import (
-    StreamingGemmBase,
+    StreamingGemmMixin,
     StreamingTileSchedulerOptions,
+    select_streaming_gemm_cls,
 )
 from stream_ep.stream_moe.tile_scheduler import MAX_LOCAL_EXPERTS
 
 
 # ---------------------------------------------------------------------------
-# Streaming kernel Y bwd class.
+# Streaming kernel Y bwd class (SM90 + SM100).
 # ---------------------------------------------------------------------------
-class StreamingMoeYBwd(StreamingGemmBase):
+class StreamingMoeYBwdMixin(StreamingGemmMixin):
     """Streaming-MoE kernel Y bwd: NN GEMM + SwiGLU bwd in epilogue +
     in-kernel dL/dweight atomic-add + postact_a_for_dW2 TMA-store.
 
@@ -183,112 +186,6 @@ class StreamingMoeYBwd(StreamingGemmBase):
         DropoutSeed(),
     )
     _epi_param_bases = (ParamsBase,)
-
-    # y_bwd is memory-LATENCY-bound — the dominant ncu stall is the L1TEX
-    # global-load scoreboard (warps waiting on global loads), ~66% of CPI at
-    # baseline. A gating sweep showed the stall is
-    # the long-K (K=H=3072) W2/A *mainloop* load, NOT the per-subtile preact
-    # reload: deepening the mainloop prefetch (ab_stage 3 -> 4, epi_c_stage=2)
-    # drops the scoreboard stall 67% -> 52% and cuts duration ~13% (626 ->
-    # 545 us at the 82ba5b shape), whereas deepening the preact prefetch
-    # (epi_c 2 -> 3) does nothing. So y_bwd forces ab_stage=4.
-    AB_STAGE_TARGET = 4
-    EPI_C_STAGE_TARGET = 2
-
-    @classmethod
-    def _compute_stages(
-        cls,
-        cta_tile_shape_mnk,
-        epi_tile,
-        a_dtype,
-        b_dtype,
-        d_dtype,
-        c_dtype,
-        epilogue_args,
-        smem_capacity,
-        occupancy,
-        warp_shape_mnk=None,
-        a_bytes_per_stage_override=None,
-        ab_extra_bytes_per_stage=0,
-    ):
-        """Force ab_stage=4 (deep mainloop W2/A prefetch) for y_bwd.
-
-        Replaces the default heuristic (which picks ab_stage=3) — y_bwd's
-        bottleneck is the L1TEX global-load scoreboard on the long-K W2/A
-        mainloop, so a deeper mainloop pipeline is the win (see the class
-        comment). ``ab_stage`` and ``epi_c_stage``
-        are pinned to ``AB_STAGE_TARGET`` / ``EPI_C_STAGE_TARGET``; the freed
-        ``epi_stage`` is set to the largest value (>= 1) that still fits the
-        per-CTA SMEM budget. The byte accounting mirrors the parent
-        ``GemmSm90._compute_stages`` exactly so this stays a stage-policy
-        override, not a divergent SMEM model.
-
-        Raises ``ValueError`` (fast, descriptive) when even ``epi_stage=1``
-        does not fit — i.e. ab_stage=4 + epi_c_stage=2 alone overflow the
-        budget for the given tile. This replaces the opaque
-        ``cudaErrorInvalidValue`` launch failure with an actionable message
-        ("shrink tile_n_y_bwd"). The tile picker (default_tile_config in
-        stream_moe.py) deliberately leaves room for ab_stage=4 at the
-        supported shapes; a too-large tile override is the error path.
-        """
-        ab_stage = cls.AB_STAGE_TARGET
-        epi_c_stage = cls.EPI_C_STAGE_TARGET
-
-        # --- byte accounting (mirrors GemmSm90._compute_stages) ---
-        epi_smem_bytes = cls.epi_smem_bytes(epilogue_args, cta_tile_shape_mnk, epi_tile, warp_shape_mnk)
-        has_tile_load = epi_smem_bytes.c_stage > 0
-        epi_tile_elems = cute.size(cute.shape(epi_tile))
-        d_bytes_per_stage = epi_tile_elems * d_dtype.width // 8 if d_dtype is not None else 0
-        epi_bytes_per_stage = d_bytes_per_stage + epi_smem_bytes.d_stage
-
-        # SMEM consumed by everything EXCEPT the epi (D-store) staging:
-        #   unstaged epi + mbar/helper reservation + ab_stage A/B operands
-        #   + epi_c_stage C-load staging + the SharedStorage alignment pads.
-        fixed_bytes = epi_smem_bytes.unstaged
-        if c_dtype is not None:
-            fixed_bytes += epi_tile_elems * c_dtype.width // 8 * epi_c_stage
-        if has_tile_load:
-            fixed_bytes += epi_smem_bytes.c_stage * epi_c_stage
-
-        # a_bytes_per_stage_override / ab_extra_bytes_per_stage carry the
-        # layout-owning transform_a and aux-A (scale strip / blockscale SF)
-        # smem the parent now threads in; both are None/0 for y_bwd's plain
-        # bf16 GEMM, but we fold them in verbatim to stay a faithful mirror.
-        a_bytes = (
-            cute.size(cute.slice_(cta_tile_shape_mnk, (None, 0, None))) * a_dtype.width // 8
-            if a_bytes_per_stage_override is None
-            else a_bytes_per_stage_override
-        )
-        b_shape = cute.slice_(cta_tile_shape_mnk, (0, None, None))
-        ab_bytes_per_stage = a_bytes + cute.size(b_shape) * b_dtype.width // 8 + ab_extra_bytes_per_stage
-        mbar_helpers_bytes = 1024
-        # SharedStorage packs [sD|sC|epi op smem][sA|sB][sAuxA]; the parent
-        # reserves one 1024 alignment quantum when there is any epi op smem,
-        # and another when ab_extra is not 1024-aligned. y_bwd has epi op smem
-        # (TileStore + ColVec ops), so the first pad applies — without it a
-        # pinned-ab_stage epi_stage pick can overflow the real struct at
-        # launch (the exact case the parent comment warns about).
-        op_smem_bytes = epi_smem_bytes.unstaged + epi_smem_bytes.d_stage + epi_smem_bytes.c_stage
-        align_pad_bytes = (1024 if op_smem_bytes else 0) + (1024 if ab_extra_bytes_per_stage % 1024 else 0)
-
-        budget = smem_capacity // occupancy
-        # Bytes left for the epi D-store staging after the pinned ab/epi_c
-        # allocations, the mbar/helper reservation, and the alignment pads.
-        epi_budget = budget - mbar_helpers_bytes - align_pad_bytes - fixed_bytes - ab_bytes_per_stage * ab_stage
-        epi_stage = epi_budget // epi_bytes_per_stage if epi_bytes_per_stage > 0 else 1
-
-        if epi_stage < 1:
-            needed = (
-                mbar_helpers_bytes + align_pad_bytes + fixed_bytes + ab_bytes_per_stage * ab_stage + epi_bytes_per_stage  # one epi stage
-            )
-            tile_m, tile_n = cta_tile_shape_mnk[0], cta_tile_shape_mnk[1]
-            raise ValueError(
-                f"StreamingMoeYBwd requires ab_stage={ab_stage} "
-                f"(epi_c_stage={epi_c_stage}, epi_stage>=1) = {needed // 1024} KB "
-                f"SMEM but the per-CTA budget is {budget // 1024} KB at "
-                f"tile=({tile_m},{tile_n}); shrink tile_n_y_bwd."
-            )
-        return ab_stage, epi_stage, epi_c_stage
 
     @mlir_namedtuple
     class EpilogueArguments(NamedTuple):
@@ -435,8 +332,81 @@ class StreamingMoeYBwd(StreamingGemmBase):
         # handles fp32 → bf16 (postact_dtype).
         return (tRS_rPostAct,)
 
-    # Scheduler hooks (get_scheduler_class / get_scheduler_arguments) and the
-    # __call__ type-shim are inherited from StreamingGemmBase.
+
+class StreamingMoeYBwdSm90(StreamingMoeYBwdMixin, GemmSm90):
+    # y_bwd is memory-LATENCY-bound on SM90 — the dominant ncu stall is the
+    # L1TEX global-load scoreboard on the long-K (K=H=3072) W2/A mainloop load.
+    # Deepening mainloop prefetch (ab_stage 3 -> 4, epi_c_stage=2) drops the
+    # scoreboard stall 67% -> 52% and cuts duration ~13% (626 -> 545 us at
+    # 82ba5b), so SM90 pins ab_stage=4.
+    AB_STAGE_TARGET = 4
+    EPI_C_STAGE_TARGET = 2
+
+    @classmethod
+    def _compute_stages(
+        cls,
+        cta_tile_shape_mnk,
+        epi_tile,
+        a_dtype,
+        b_dtype,
+        d_dtype,
+        c_dtype,
+        epilogue_args,
+        smem_capacity,
+        occupancy,
+        warp_shape_mnk=None,
+        a_bytes_per_stage_override=None,
+        ab_extra_bytes_per_stage=0,
+    ):
+        """Force ab_stage=4 (deep mainloop W2/A prefetch) for SM90 y_bwd.
+
+        Mirrors ``GemmSm90._compute_stages`` byte accounting and raises a
+        descriptive ``ValueError`` if even ``epi_stage=1`` does not fit.
+        """
+        ab_stage = cls.AB_STAGE_TARGET
+        epi_c_stage = cls.EPI_C_STAGE_TARGET
+
+        epi_smem_bytes = cls.epi_smem_bytes(epilogue_args, cta_tile_shape_mnk, epi_tile, warp_shape_mnk)
+        has_tile_load = epi_smem_bytes.c_stage > 0
+        epi_tile_elems = cute.size(cute.shape(epi_tile))
+        d_bytes_per_stage = epi_tile_elems * d_dtype.width // 8 if d_dtype is not None else 0
+        epi_bytes_per_stage = d_bytes_per_stage + epi_smem_bytes.d_stage
+
+        fixed_bytes = epi_smem_bytes.unstaged
+        if c_dtype is not None:
+            fixed_bytes += epi_tile_elems * c_dtype.width // 8 * epi_c_stage
+        if has_tile_load:
+            fixed_bytes += epi_smem_bytes.c_stage * epi_c_stage
+
+        a_bytes = (
+            cute.size(cute.slice_(cta_tile_shape_mnk, (None, 0, None))) * a_dtype.width // 8
+            if a_bytes_per_stage_override is None
+            else a_bytes_per_stage_override
+        )
+        b_shape = cute.slice_(cta_tile_shape_mnk, (0, None, None))
+        ab_bytes_per_stage = a_bytes + cute.size(b_shape) * b_dtype.width // 8 + ab_extra_bytes_per_stage
+        mbar_helpers_bytes = 1024
+        op_smem_bytes = epi_smem_bytes.unstaged + epi_smem_bytes.d_stage + epi_smem_bytes.c_stage
+        align_pad_bytes = (1024 if op_smem_bytes else 0) + (1024 if ab_extra_bytes_per_stage % 1024 else 0)
+
+        budget = smem_capacity // occupancy
+        epi_budget = budget - mbar_helpers_bytes - align_pad_bytes - fixed_bytes - ab_bytes_per_stage * ab_stage
+        epi_stage = epi_budget // epi_bytes_per_stage if epi_bytes_per_stage > 0 else 1
+
+        if epi_stage < 1:
+            needed = mbar_helpers_bytes + align_pad_bytes + fixed_bytes + ab_bytes_per_stage * ab_stage + epi_bytes_per_stage
+            tile_m, tile_n = cta_tile_shape_mnk[0], cta_tile_shape_mnk[1]
+            raise ValueError(
+                f"StreamingMoeYBwd requires ab_stage={ab_stage} "
+                f"(epi_c_stage={epi_c_stage}, epi_stage>=1) = {needed // 1024} KB "
+                f"SMEM but the per-CTA budget is {budget // 1024} KB at "
+                f"tile=({tile_m},{tile_n}); shrink tile_n_y_bwd."
+            )
+        return ab_stage, epi_stage, epi_c_stage
+
+
+class StreamingMoeYBwdSm100(StreamingMoeYBwdMixin, GemmSm100):
+    pass
 
 
 # ---------------------------------------------------------------------------
@@ -455,7 +425,7 @@ def _compile_streaming_moe_y_bwd(
     device_capacity,
     dropout_p: float = 0.0,
 ):
-    assert device_capacity[0] == 9, "Streaming MoE kernel Y bwd is SM90-only for now"
+    gemm_cls = select_streaming_gemm_cls(device_capacity, StreamingMoeYBwdSm90, StreamingMoeYBwdSm100, name="Streaming MoE kernel Y bwd")
 
     H_sym = cute.sym_int()
     I_sym = cute.sym_int()
@@ -528,7 +498,7 @@ def _compile_streaming_moe_y_bwd(
         total_tiles=Int32(0),
     )
 
-    epi_args = StreamingMoeYBwd.EpilogueArguments(
+    epi_args = StreamingMoeYBwdMixin.EpilogueArguments(
         mAuxOut=mAuxOut,
         mColVecBroadcast=pool_topk_weight,
         mPaddingMask=pool_recv_token,
@@ -548,7 +518,7 @@ def _compile_streaming_moe_y_bwd(
         gemm_obj.dropout_scale = 1.0 / (1.0 - dropout_p)
 
     return compile_gemm_kernel(
-        StreamingMoeYBwd,
+        gemm_cls,
         a_dtype,
         (tile_m, tile_n),
         (cluster_m, cluster_n, 1),
@@ -763,7 +733,7 @@ def streaming_moe_y_bwd(
     cu_seqlens_m = (expert_pool_block_offset.to(torch.int32) * tile_m).contiguous()
 
     device_capacity = get_device_capacity(dL_do_pool.device)
-    assert device_capacity[0] == 9, "Streaming MoE kernel Y bwd is SM90-only for now"
+    select_streaming_gemm_cls(device_capacity, StreamingMoeYBwdSm90, StreamingMoeYBwdSm100, name="Streaming MoE kernel Y bwd")
 
     a_dtype = torch2cute_dtype_map[dL_do_pool.dtype]
     b_dtype = torch2cute_dtype_map[W2.dtype]
@@ -803,7 +773,7 @@ def streaming_moe_y_bwd(
 
     if dropout_p > 0:
         assert dropout_seed is not None, "dropout_p > 0 needs a dropout_seed"
-    epi_args = StreamingMoeYBwd.EpilogueArguments(
+    epi_args = StreamingMoeYBwdMixin.EpilogueArguments(
         mAuxOut=postact_a_for_dW2_flat,
         mColVecBroadcast=pool_topk_weight,
         mPaddingMask=pool_recv_token,
