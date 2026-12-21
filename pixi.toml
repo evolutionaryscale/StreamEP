@@ -37,7 +37,7 @@ nvidia-nvshmem-cu13 = "==3.4.5"
 
 [activation.env]
 CUDA_HOME = "$CONDA_PREFIX"
-TORCH_CUDA_ARCH_LIST = "9.0"
+TORCH_CUDA_ARCH_LIST = "9.0;10.0"
 
 [tasks.build-wheel]
 cmd = "python scripts/build_wheel.py"

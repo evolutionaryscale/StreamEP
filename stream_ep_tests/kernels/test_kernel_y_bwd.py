@@ -119,8 +119,10 @@ def test_kernel_y_bwd_streamed_gradients(shape):
 
 
 def test_oversized_tile_raises():
-    """A tile too large for y_bwd's four-stage mainloop fails at compile time
-    with an actionable message, not as an invalid launch."""
+    """A tile too large for SM90 y_bwd's pinned four-stage mainloop fails at
+    compile time with an actionable message, not as an invalid launch."""
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("SM90-only ab_stage=4 SMEM budget guard (SM100 uses GemmSm100._compute_stages)")
     E, H, I, tiles = 1, 4096, 1024, 1  # 256-wide tiles over a large K
     slots = tiles * TILE_M
     z = lambda *s, dtype=DTYPE: torch.zeros(*s, dtype=dtype, device="cuda")  # noqa: E731

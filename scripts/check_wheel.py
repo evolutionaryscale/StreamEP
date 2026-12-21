@@ -3,7 +3,7 @@
 Checks that dist/ holds exactly one wheel for pyproject.toml's version, that it
 ships only the library (no tests or bench harnesses), and that its compiled
 extension is loadable from evoscale's env rather than the build machine's:
-$ORIGIN-relative rpath only, SM90 SASS only, and no glibc symbol newer than
+$ORIGIN-relative rpath only, SM90/SM100 SASS only, and no glibc symbol newer than
 evoscale's libc floor.
 
     python scripts/check_wheel.py [dist_dir]
@@ -21,7 +21,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 MAX_GLIBC = (2, 28)
 MAX_GLIBCXX = (3, 4, 33)  # libstdc++ of gcc 14, evoscale's compiler
-CUDA_ARCHS = {"sm_90"}
+CUDA_ARCHS = {"sm_90", "sm_100"}
 EXTENSION = "stream_ep_cpp.cpython-312-x86_64-linux-gnu.so"
 
 

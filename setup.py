@@ -76,10 +76,13 @@ if __name__ == "__main__":
         # Disable internode kernels
         assert disable_nvshmem
     else:
-        # Prefer H800 series
-        os.environ["TORCH_CUDA_ARCH_LIST"] = os.getenv("TORCH_CUDA_ARCH_LIST", "9.0")
+        # Target Hopper (H100) and datacenter Blackwell (B200/B300). Baseline
+        # `10.0` (not `10.0a` or `10.3`) is required so `-dlink` matches
+        # `libnvshmem_device.a`'s `sm_100` ELF while remaining binary-compatible
+        # with all CC 10.x devices including B300 (`sm_103`).
+        os.environ["TORCH_CUDA_ARCH_LIST"] = os.getenv("TORCH_CUDA_ARCH_LIST", "9.0;10.0")
 
-        # CUDA 12 flags
+        # CUDA 12+ flags
         nvcc_flags.extend(["-rdc=true", "--ptxas-options=--register-usage-level=10"])
 
     # Disable LD/ST tricks, as some CUDA version does not support `.L1::no_allocate`

@@ -54,6 +54,8 @@ from quack.cute_dsl_utils import (
 )
 from quack.epilogue.ops import TileStore
 from quack.gemm_default_epi import GemmDefaultEpiMixin
+from quack.gemm_sm90 import GemmSm90
+from quack.gemm_sm100 import GemmSm100
 from quack.gemm_tvm_ffi_utils import compile_gemm_kernel
 from quack.rounding import RoundingMode
 from quack.varlen_utils import VarlenArguments
@@ -65,16 +67,17 @@ from stream_ep.stream_moe.expert_dropout import (
 )
 from stream_ep.stream_moe.ptx_helpers import threadfence_system
 from stream_ep.stream_moe.streaming_gemm_base import (
-    StreamingGemmBase,
+    StreamingGemmMixin,
     StreamingTileSchedulerOptions,
+    select_streaming_gemm_cls,
 )
 from stream_ep.stream_moe.tile_scheduler import MAX_LOCAL_EXPERTS
 
 
 # ---------------------------------------------------------------------------
-# Streaming kernel A class.
+# Streaming kernel A class (SM90 + SM100).
 # ---------------------------------------------------------------------------
-class StreamingMoeA(StreamingGemmBase):
+class StreamingMoeAMixin(StreamingGemmMixin):
     """Streaming-MoE kernel A: standard strided varlen_m GEMM + gated SwiGLU
     with the queue-pull streaming scheduler. Pool layout means kernel A uses
     the base GEMM mainloop's varlen_m path verbatim — no per-tile gather
@@ -161,6 +164,14 @@ class StreamingMoeA(StreamingGemmBase):
         return (tRS_rAuxOut,)
 
 
+class StreamingMoeASm90(StreamingMoeAMixin, GemmSm90):
+    pass
+
+
+class StreamingMoeASm100(StreamingMoeAMixin, GemmSm100):
+    pass
+
+
 # ---------------------------------------------------------------------------
 # JIT compile factory.
 # ---------------------------------------------------------------------------
@@ -179,7 +190,7 @@ def _compile_streaming_moe_a(
     store_preact: bool = False,
     dropout_p: float = 0.0,
 ):
-    assert device_capacity[0] == 9, "Streaming MoE kernel A is SM90-only for now"
+    gemm_cls = select_streaming_gemm_cls(device_capacity, StreamingMoeASm90, StreamingMoeASm100, name="Streaming MoE kernel A")
     assert activation in gate_fn_map, f"Need a gated activation; got {activation}"
 
     H_sym = cute.sym_int()
@@ -236,7 +247,7 @@ def _compile_streaming_moe_a(
         total_tiles=Int32(0),
     )
 
-    epi_args = StreamingMoeA.EpilogueArguments(
+    epi_args = StreamingMoeAMixin.EpilogueArguments(
         mAuxOut=mAuxOut,
         rounding_mode=RoundingMode.RN,
         dropout_seed=Int32(0) if dropout_p > 0 else None,
@@ -254,7 +265,7 @@ def _compile_streaming_moe_a(
         gemm_obj.dropout_scale = 1.0 / (1.0 - dropout_p)
 
     return compile_gemm_kernel(
-        StreamingMoeA,
+        gemm_cls,
         a_dtype,
         (tile_m, tile_n),
         (cluster_m, cluster_n, 1),
@@ -482,7 +493,7 @@ def streaming_moe_a(
     cu_seqlens_m = (expert_pool_block_offset.to(torch.int32) * tile_m).contiguous()
 
     device_capacity = get_device_capacity(pool.device)
-    assert device_capacity[0] == 9, "Streaming MoE kernel A is SM90-only for now"
+    select_streaming_gemm_cls(device_capacity, StreamingMoeASm90, StreamingMoeASm100, name="Streaming MoE kernel A")
 
     a_dtype = torch2cute_dtype_map[pool.dtype]
     b_dtype = torch2cute_dtype_map[W1.dtype]
@@ -515,7 +526,7 @@ def streaming_moe_a(
 
     if dropout_p > 0:
         assert dropout_seed is not None, "dropout_p > 0 needs a dropout_seed"
-    epi_args = StreamingMoeA.EpilogueArguments(
+    epi_args = StreamingMoeAMixin.EpilogueArguments(
         mAuxOut=postact_flat,
         rounding_mode=None,  # Constexpr; pass None at call time
         dropout_seed=Int32(dropout_seed) if dropout_p > 0 else None,
