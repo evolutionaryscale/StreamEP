@@ -231,6 +231,8 @@ def main():
         "of experts get hot_weight× sampling weight. 0 (default) = uniform.",
     )
     p.add_argument("--skew_hot_weight", type=float, default=4.0)
+    p.add_argument("--weight_dtype", type=str, default="bf16", choices=["bf16", "fp32"])
+    p.add_argument("--dw_scale", type=float, default=1.0)
     args = p.parse_args()
 
     # --act_ckpt_level overrides --recompute_preact (the bool 0/1 alias).
@@ -268,9 +270,10 @@ def main():
     buffer = make_buffer(group, args.num_sms, hidden=H)
 
     # Replicated W1 / W2 across ranks (each rank slices its E_local share).
+    weight_dtype = torch.float32 if args.weight_dtype == "fp32" else DTYPE
     g = torch.Generator(device=device).manual_seed(42)
-    w1_full = (torch.randn(NUM_EXPERTS, 2 * I, H, dtype=DTYPE, device=device, generator=g) * 0.02).contiguous()
-    w2_full = (torch.randn(NUM_EXPERTS, H, I, dtype=DTYPE, device=device, generator=g) * 0.02).contiguous()
+    w1_full = (torch.randn(NUM_EXPERTS, 2 * I, H, dtype=weight_dtype, device=device, generator=g) * 0.02).contiguous()
+    w2_full = (torch.randn(NUM_EXPERTS, H, I, dtype=weight_dtype, device=device, generator=g) * 0.02).contiguous()
     w1_local = w1_full[rank * local_E : (rank + 1) * local_E].contiguous()
     w2_local = w2_full[rank * local_E : (rank + 1) * local_E].contiguous()
     w1_local.requires_grad_(True)
@@ -312,7 +315,7 @@ def main():
             f"tile_n_y={resolved_cfg.tile_n_y} cluster_n_y={resolved_cfg.cluster_n_y} tile_n_y_bwd={resolved_cfg.tile_n_y_bwd} "
             f"tile_n_a_bwd={resolved_cfg.tile_n_a_bwd} "
             f"num_sms_a={resolved_cfg.num_sms_a} num_sms_y={resolved_cfg.num_sms_y} "
-            f"act_ckpt_level={act_ckpt_level}",
+            f"act_ckpt_level={act_ckpt_level} weight_dtype={args.weight_dtype} dw_scale={args.dw_scale}",
             flush=True,
         )
 
@@ -331,6 +334,7 @@ def main():
             num_experts=NUM_EXPERTS,
             tile_config=tile_cfg,
             activation_checkpoint_level=act_ckpt_level,
+            dw_scale=args.dw_scale,
         )
         out.sum().backward()
     torch.cuda.synchronize()
@@ -382,6 +386,7 @@ def main():
                     num_experts=NUM_EXPERTS,
                     tile_config=tile_cfg,
                     activation_checkpoint_level=act_ckpt_level,
+                    dw_scale=args.dw_scale,
                 )
             fwd_ends[step].record()
             bwd_starts[step].record()
