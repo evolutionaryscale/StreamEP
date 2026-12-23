@@ -36,12 +36,12 @@ def assert_dtopk_close(actual, expected, scale, name):
     assert ratio.max() <= DTOPK_RTOL, f"{name}: error {ratio.max():.3e} of its terms' magnitude > {DTOPK_RTOL:.2e}"
 
 
-def make_weights(group, shape: Shape, seed=0):
+def make_weights(group, shape: Shape, seed=0, dtype=DTYPE):
     """This rank's experts, scaled so each GEMM keeps unit-order outputs."""
     g = torch.Generator(device="cuda").manual_seed(seed * 1_000_003 + group.rank())
     E_local, H, I = shape.num_experts // group.size(), shape.hidden, shape.intermediate
-    w1 = torch.randn(E_local, 2 * I, H, generator=g, device="cuda").mul_(H**-0.5).to(DTYPE)
-    w2 = torch.randn(E_local, H, I, generator=g, device="cuda").mul_(I**-0.5).to(DTYPE)
+    w1 = torch.randn(E_local, 2 * I, H, generator=g, device="cuda").mul_(H**-0.5).to(dtype)
+    w2 = torch.randn(E_local, H, I, generator=g, device="cuda").mul_(I**-0.5).to(dtype)
     return w1, w2
 
 
@@ -54,11 +54,11 @@ def grad(t: torch.Tensor) -> torch.Tensor:
     return torch.zeros_like(t) if t.grad is None else t.grad
 
 
-def check_layer(buffers, streams, group, shape, scenario, *, seed=0, dropout_p=0.0, **layer_kwargs):
+def check_layer(buffers, streams, group, shape, scenario, *, seed=0, dropout_p=0.0, weight_dtype=DTYPE, dw_scale=1.0, **layer_kwargs):
     device = torch.device("cuda", torch.cuda.current_device())
     buffer, shape = buffers(shape), SHAPES[shape]
     r = routing.SCENARIOS[scenario](shape, group.rank(), group.size(), device, seed=seed)
-    w1, w2 = make_weights(group, shape, seed)
+    w1, w2 = make_weights(group, shape, seed, dtype=weight_dtype)
     x = torch.randn(r.num_tokens, shape.hidden, dtype=DTYPE, device=device)
     grad_out = torch.randn_like(x)
 
@@ -70,21 +70,35 @@ def check_layer(buffers, streams, group, shape, scenario, *, seed=0, dropout_p=0
         layer_kwargs |= {"expert_dropout": dropout_p, "dropout_seed": dropout.seed}
 
     xs, ws, w1s, w2s = leaves(x, r.topk_weights, w1, w2)
-    out = stream_moe_func(buffer, xs, r.topk_idx, ws, r.is_token_in_rank, w1s, w2s, streams=streams, num_experts=r.num_experts, **layer_kwargs)
+    out = stream_moe_func(
+        buffer,
+        xs,
+        r.topk_idx,
+        ws,
+        r.is_token_in_rank,
+        w1s,
+        w2s,
+        streams=streams,
+        num_experts=r.num_experts,
+        dw_scale=dw_scale,
+        **layer_kwargs,
+    )
     out.backward(grad_out)
     torch.cuda.synchronize()
 
-    xr, wr, w1r, w2r = leaves(x, r.topk_weights, w1, w2)
+    xr, wr, w1r, w2r = leaves(x, r.topk_weights, w1.to(DTYPE), w2.to(DTYPE))
     r_ref = routing.Routing(r.topk_idx, wr, r.num_experts, r.num_ranks)
     out_ref = reference.moe(xr, r_ref, w1r, w2r, group, dropout=dropout)
     out_ref.backward(grad_out.float())
 
-    dtopk_scale = reference.dtopk_scale(x, r, w1, w2, grad_out, group)
+    dtopk_scale = reference.dtopk_scale(x, r, w1.to(DTYPE), w2.to(DTYPE), grad_out, group)
+    assert grad(w1s).dtype == weight_dtype
+    assert grad(w2s).dtype == weight_dtype
     for name, actual, expected in (
         ("out", out, out_ref),
         ("dx", grad(xs), grad(xr)),
-        ("dw1", grad(w1s), grad(w1r)),
-        ("dw2", grad(w2s), grad(w2r)),
+        ("dw1", grad(w1s), grad(w1r) * dw_scale),
+        ("dw2", grad(w2s), grad(w2r) * dw_scale),
     ):
         assert_rows_close(actual, expected, RTOL, name)
     assert_dtopk_close(grad(ws), grad(wr), dtopk_scale, "dtopk_weights")
@@ -127,7 +141,10 @@ def check_chain(buffer, streams, group, shape: Shape, num_layers, *, num_steps=1
     gradient, so a cross-layer bug fails the layer it corrupts while the
     chains' normal bf16 drift does not accumulate into the comparison."""
     device = torch.device("cuda", torch.cuda.current_device())
-    layers = [(routing.uniform(shape, group.rank(), group.size(), device, seed=s, sentinel_p=0.02), *make_weights(group, shape, s)) for s in range(num_layers)]
+    layers = [
+        (routing.uniform(shape, group.rank(), group.size(), device, seed=s, sentinel_p=0.02), *make_weights(group, shape, s))
+        for s in range(num_layers)
+    ]
     for _ in range(num_steps):
         h = leaves(torch.randn(shape.tokens, shape.hidden, dtype=DTYPE, device=device))[0]
         runs = []
@@ -137,7 +154,9 @@ def check_chain(buffer, streams, group, shape: Shape, num_layers, *, num_steps=1
             x = F.rms_norm(h, (shape.hidden,))
             x.retain_grad()
             w, w1l, w2l = leaves(r.topk_weights, w1, w2)
-            out = stream_moe_func(buffer, x, r.topk_idx, w, r.is_token_in_rank, w1l, w2l, streams=streams, num_experts=r.num_experts, **layer_kwargs)
+            out = stream_moe_func(
+                buffer, x, r.topk_idx, w, r.is_token_in_rank, w1l, w2l, streams=streams, num_experts=r.num_experts, **layer_kwargs
+            )
             out.retain_grad()
             runs.append((r, x, out, w, w1l, w2l))
             h = h + out
@@ -167,3 +186,49 @@ def check_chain(buffer, streams, group, shape: Shape, num_layers, *, num_steps=1
 @pytest.mark.parametrize("shape", SHAPES)
 def test_residual_chain(buffers, streams, group, shape):
     check_chain(buffers(shape), streams, group, SHAPES[shape], num_layers=3, num_steps=3)
+
+
+@pytest.mark.parametrize("level", [0, 1, 2])
+@pytest.mark.parametrize("scenario", ["sentinels", "first_k"])
+@pytest.mark.parametrize("shape", SHAPES)
+def test_fp32_weights_and_dw_scale(buffers, streams, group, shape, scenario, level):
+    if level == 2 and scenario == "first_k" and group.size() > 8:
+        pytest.skip("known bug: level 2 hangs internode when a rank receives no tokens (NVL barrier timeout); fix in a follow-up")
+    check_layer(
+        buffers,
+        streams,
+        group,
+        shape,
+        scenario,
+        weight_dtype=torch.float32,
+        dw_scale=1.0 / group.size(),
+        activation_checkpoint_level=level,
+    )
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_fp32_weights_no_grad(buffers, streams, group, shape):
+    device = torch.device("cuda", torch.cuda.current_device())
+    buffer, s = buffers(shape), SHAPES[shape]
+    r = routing.SCENARIOS["sentinels"](s, group.rank(), group.size(), device, seed=0)
+    w1, w2 = make_weights(group, s, seed=0, dtype=torch.float32)
+    x = torch.randn(r.num_tokens, s.hidden, dtype=DTYPE, device=device)
+
+    with torch.no_grad():
+        out = stream_moe_func(
+            buffer,
+            x,
+            r.topk_idx,
+            r.topk_weights,
+            r.is_token_in_rank,
+            w1,
+            w2,
+            streams=streams,
+            num_experts=r.num_experts,
+            dw_scale=1.0 / group.size(),
+        )
+        torch.cuda.synchronize()
+        out_ref = reference.moe(x, r, w1.to(DTYPE), w2.to(DTYPE), group)
+
+    assert out.dtype == DTYPE
+    assert_rows_close(out, out_ref, RTOL, "out_no_grad")

@@ -45,11 +45,20 @@ def padded_operands(layout: PoolLayout, garbage_cols: int, masked_cols: int, gar
     return garbage_side, masked_side
 
 
-def grouped_dw(layout: PoolLayout, a: torch.Tensor, b: torch.Tensor, **kwargs) -> torch.Tensor:
-    """dW[e] = a[slots_e].T @ b[slots_e] over each expert's padded slot range."""
-    out = torch.full((layout.num_experts, a.shape[1], b.shape[1]), float("nan"), dtype=a.dtype, device="cuda")
+def grouped_dw(
+    layout: PoolLayout,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    out_dtype: torch.dtype | None = None,
+    alpha: float = 1.0,
+    **kwargs,
+) -> torch.Tensor:
+    """dW[e] = alpha * (a[slots_e].T @ b[slots_e]) over each expert's padded slot range."""
+    dtype = a.dtype if out_dtype is None else out_dtype
+    out = torch.full((layout.num_experts, a.shape[1], b.shape[1]), float("nan"), dtype=dtype, device="cuda")
     cu_seqlens_k = (layout.block_offset() * TILE_M).contiguous()
-    gemm(a.t(), b.t(), out, None, None, cu_seqlens_k=cu_seqlens_k, **kwargs)
+    gemm(a.t(), b.t(), out, None, None, alpha=alpha, cu_seqlens_k=cu_seqlens_k, **kwargs)
     torch.cuda.synchronize()
     return out
 
@@ -93,3 +102,17 @@ def test_dw_gemm_reads_padding(which):
     a, b, _ = operands(which, layout, H, I, float("nan"))
     dw = grouped_dw(layout, a, b, **dw_kwargs(which, H, I))
     assert not torch.isfinite(dw).all(), "padding NaN did not reach dW"
+
+
+@pytest.mark.parametrize("alpha", [1.0, 0.125], ids=["alpha1", "alpha_ep8"])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("which", ["dW1", "dW2"])
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("shape", KERNEL_SHAPES)
+def test_dw_gemm_out_dtype_and_alpha(shape, layout, which, out_dtype, alpha):
+    (H, I), layout = KERNEL_SHAPES[shape], LAYOUTS[layout]
+    a, b, garbage_side = operands(which, layout, H, I, float("nan"))
+    zero_padding_rows(garbage_side, layout.block_offset(), layout.frequency(), TILE_M)
+    dw = grouped_dw(layout, a, b, out_dtype=out_dtype, alpha=alpha, **dw_kwargs(which, H, I))
+    assert dw.dtype == out_dtype
+    assert_rows_close(dw, reference_dw(layout, a, b) * alpha, RTOL, f"{which}_{out_dtype}_{alpha}")

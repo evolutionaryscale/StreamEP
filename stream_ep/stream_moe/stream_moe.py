@@ -459,6 +459,7 @@ class StreamMoEFunc(torch.autograd.Function):
         activation_checkpoint_level: int = 0,
         expert_dropout: float = 0.0,
         dropout_seed: int = 0,
+        dw_scale: float = 1.0,
     ) -> torch.Tensor:
         # activation_checkpoint_level: 0 = save preact_a + pool (no ckpt);
         # 1 = save pool, recompute preact_a in bwd; 2 = save compressed
@@ -481,11 +482,27 @@ class StreamMoEFunc(torch.autograd.Function):
 
         caller_stream = torch.cuda.current_stream()
 
+        # Allocate bf16 weight cast buffers on caller_stream (default pool, NO
+        # record_stream) before the layer-start wait so streams.compute can cast
+        # master weights in parallel with dispatch metadata + host poll + startup.
+        # Free-side safety is the layer-end caller.wait_stream(compute) back-edge.
+        cast_w1 = w1_local.dtype != x.dtype
+        cast_w2 = w2_local.dtype != x.dtype
+        w1_bf16 = torch.empty(w1_local.shape, dtype=x.dtype, device=w1_local.device) if cast_w1 else w1_local
+        w2_bf16 = torch.empty(w2_local.shape, dtype=x.dtype, device=w2_local.device) if cast_w2 else w2_local
+
         # Layer-start back-edges. Prevent iter N's persistent kernel A / Y
         # CTAs (and combine sender CTAs) from starving iter N+1's dispatch
         # on shared SMs. We gate both streams the layer will launch work on.
         streams.communicate.wait_stream(caller_stream)
         streams.compute.wait_stream(caller_stream)
+
+        if cast_w1 or cast_w2:
+            with torch.cuda.stream(streams.compute):
+                if cast_w1:
+                    w1_bf16.copy_(w1_local)
+                if cast_w2:
+                    w2_bf16.copy_(w2_local)
 
         _nvtx_push(f"fwd_dispatch_{_fid}")
         with torch.cuda.stream(streams.communicate):
@@ -593,7 +610,7 @@ class StreamMoEFunc(torch.autograd.Function):
             if handle.total_tiles > 0:
                 streaming_moe_a(
                     pool,
-                    w1_local,
+                    w1_bf16,
                     postact_a,
                     handle.expert_pool_block_offset,
                     handle.pool_arrival_count,
@@ -618,7 +635,7 @@ class StreamMoEFunc(torch.autograd.Function):
                 buffer.bump_kernel_y_issued()
                 streaming_moe_y(
                     postact_a,
-                    w2_local,
+                    w2_bf16,
                     handle.o,
                     handle.pool_recv_token,
                     handle.pool_topk_weight,
@@ -734,6 +751,7 @@ class StreamMoEFunc(torch.autograd.Function):
         # kernel_y_bwd regenerates the dropout mask from the same seed.
         ctx.expert_dropout = expert_dropout
         ctx.dropout_seed = dropout_seed
+        ctx.dw_scale = dw_scale
         _nvtx_pop()  # moe_fwd
         return out
 
@@ -868,9 +886,15 @@ class StreamMoEFunc(torch.autograd.Function):
         # dL_dweight: per-pid_n fp32 atomic-add target; MUST zero-init.
         dL_dweight = torch.empty(TK_padded, dtype=torch.float32, device=device)
         # quack `gemm` with default `add_to_output=False` overwrites D, so neither
-        # dW destination needs zero-init.
+        # dW destination needs zero-init. Keeps master weight dtype (e.g. fp32).
         dW1_local = torch.empty_like(w1_local)
         dW2_local = torch.empty_like(w2_local)
+        # Re-cast master weights to activation dtype on streams.compute (when
+        # needed and total_tiles > 0), overlapping with dispatch_grads.
+        cast_w1 = total_tiles > 0 and w1_local.dtype != dtype
+        cast_w2 = total_tiles > 0 and w2_local.dtype != dtype
+        w1_bf16 = torch.empty(w1_local.shape, dtype=dtype, device=device) if cast_w1 else w1_local
+        w2_bf16 = torch.empty(w2_local.shape, dtype=dtype, device=device) if cast_w2 else w2_local
         # NO record_stream on the scratch above. It's caller-allocated and freed
         # as locals at bwd return — AFTER the layer-end
         # caller.wait_stream(compute/communicate) back-edges — so any later reuse
@@ -887,6 +911,21 @@ class StreamMoEFunc(torch.autograd.Function):
         # (Also required before the FWD-written handle reads below.)
         streams.communicate.wait_stream(caller_stream)
         streams.compute.wait_stream(caller_stream)
+
+        # Overlap master-weight casts with dispatch_grads: cast the weight
+        # consumed first (w1 for ac>=1 preact recompute, w2 for ac==0 y_bwd).
+        if cast_w1 or cast_w2:
+            with torch.cuda.stream(streams.compute):
+                if ctx.activation_checkpoint_level >= 1:
+                    if cast_w1:
+                        w1_bf16.copy_(w1_local)
+                    if cast_w2:
+                        w2_bf16.copy_(w2_local)
+                else:
+                    if cast_w2:
+                        w2_bf16.copy_(w2_local)
+                    if cast_w1:
+                        w1_bf16.copy_(w1_local)
 
         # Zero-init targets — AFTER the fan-out gate so the memsets are ordered
         # after caller's prior use of any recycled block.
@@ -982,7 +1021,7 @@ class StreamMoEFunc(torch.autograd.Function):
                 # is co-resident first and this GEMM only fills leftover SMs.
                 gemm(
                     pool,  # A (TK_padded, H) k-major
-                    w1_local,  # B (E_local, 2I, H)=(l,n,k)
+                    w1_bf16,  # B (E_local, 2I, H)=(l,n,k)
                     preact_a.view(TK_padded, two_I),  # D (TK_padded, 2I) n-major
                     None,  # C
                     None,  # tile_count_semaphore
@@ -1006,7 +1045,7 @@ class StreamMoEFunc(torch.autograd.Function):
             with torch.cuda.stream(streams.compute):
                 streaming_moe_y_bwd(
                     dL_do_pool,
-                    w2_local,
+                    w2_bf16,
                     dL_dswiglu_in,
                     postact_a_for_dW2,
                     handle.pool_topk_weight,
@@ -1038,7 +1077,7 @@ class StreamMoEFunc(torch.autograd.Function):
                 buffer.bump_kernel_a_bwd_issued()
                 streaming_moe_a_bwd(
                     dL_dswiglu_in,
-                    w1_local,
+                    w1_bf16,
                     dL_dx_per_r,
                     handle.pool_recv_token,
                     bwd_k_local_remaining,
@@ -1106,6 +1145,7 @@ class StreamMoEFunc(torch.autograd.Function):
                 # its tail on communicate.
                 for operand in (dL_do_pool, pool):
                     zero_padding_rows(operand, handle.expert_pool_block_offset, handle.expert_frequency, tile_m)
+                dw_scale: float = ctx.dw_scale
                 # dW2[e] = postact_a_for_dW2[slot_range_e].T @ dL_do_pool[slot_range_e]
                 postact_a_for_dW2_flat = postact_a_for_dW2.view(TK_padded, I)
                 gemm(
@@ -1120,6 +1160,7 @@ class StreamMoEFunc(torch.autograd.Function):
                     cluster_N=cluster_n_dW2,
                     pingpong=pingpong_dW2,
                     max_swizzle_size=swizzle_dW2,
+                    alpha=dw_scale,
                     cu_seqlens_k=cu_seqlens_k,
                 )
                 # dW1[e] = (dL_dswiglu_in[slot_range_e]).T @ pool[slot_range_e]
@@ -1136,6 +1177,7 @@ class StreamMoEFunc(torch.autograd.Function):
                     cluster_N=cluster_n_dW1,
                     pingpong=pingpong_dW1,
                     max_swizzle_size=swizzle_dW1,
+                    alpha=dw_scale,
                     cu_seqlens_k=cu_seqlens_k,
                 )
         else:
@@ -1146,15 +1188,6 @@ class StreamMoEFunc(torch.autograd.Function):
         # ── Exit chain back to caller_stream ───────────────────────────────
         caller_stream.wait_stream(streams.communicate)
         caller_stream.wait_stream(streams.compute)
-
-        # Outputs of combine_grads were allocated on streams.communicate;
-        # dW1 / dW2 on streams.compute. Record them on caller_stream so
-        # the caching allocator can recycle correctly once the upstream
-        # backward consumes them.
-        dL_dx.record_stream(caller_stream)
-        dL_dtopk_weights.record_stream(caller_stream)
-        dW1_local.record_stream(caller_stream)
-        dW2_local.record_stream(caller_stream)
 
         _nvtx_pop()  # moe_bwd
 
@@ -1172,6 +1205,7 @@ class StreamMoEFunc(torch.autograd.Function):
             None,  # activation_checkpoint_level
             None,  # expert_dropout
             None,  # dropout_seed
+            None,  # dw_scale
         )
 
 
@@ -1190,6 +1224,7 @@ def stream_moe_func(
     activation_checkpoint_level: int = 0,
     expert_dropout: float = 0.0,
     dropout_seed: int | None = None,
+    dw_scale: float = 1.0,
 ) -> torch.Tensor:
     """One MoE forward layer: dispatch + kernel A + kernel Y + combine.
 
@@ -1224,6 +1259,16 @@ def stream_moe_func(
     training mode. ``dropout_seed`` defaults to :func:`expert_dropout.draw_seed`
     (torch CPU RNG, so checkpoint recompute replays it). 0 runs the unchanged
     kernels.
+
+    ``w1_local`` / ``w2_local`` may be passed in ``x.dtype`` (bf16 fast path)
+    or ``torch.float32`` (master weights). When fp32, transient bf16 casts run
+    on ``streams.compute`` overlapped with dispatch (fwd) and dispatch_grads
+    (bwd) and are dropped after each pass; backward writes ``dW1`` / ``dW2``
+    directly in ``w1_local.dtype`` / ``w2_local.dtype`` (fp32).
+
+    ``dw_scale`` (default 1.0): scalar multiplier folded into the ``dW1`` /
+    ``dW2`` grouped-GEMM epilogue (e.g. ``1 / ep_size`` for EP grad
+    normalization). ``1.0`` preserves quack's static-epilogue fast path.
 
     Compile interaction: this entry point is eager-only. Callers that want
     ``torch.compile`` around the outer model must apply
@@ -1268,4 +1313,5 @@ def stream_moe_func(
         activation_checkpoint_level,
         expert_dropout,
         dropout_seed if expert_dropout > 0 else 0,
+        dw_scale,
     )
